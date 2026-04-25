@@ -8,5 +8,8 @@
   },
   "devDependencies": {
     "vitest": "^2.0.0"
+  },
+  "dependencies": {
+    "jose": "^6.2.2"
   }
 }
