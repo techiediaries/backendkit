@@ -257,16 +257,19 @@ The PWA is a separate project. BackendKit only provides the API.
 
 ---
 
-## Phase 0 — Contracts
+## Phase 1 — ComputeRouter + Registry + Rotator
 
-**File:** `contracts.js`
-**Exit criteria:** parses with zero errors, no tests needed
+**Contracts first:** `contracts/compute.js`
+**Files:** `src/registry.js`, `src/router.js`, `src/rotator.js`
+**Fake:** `adapters/compute/fake.js`
+**Tests:** `tests/phase1/router.test.js`
+**Exit criteria:** contracts parse + 28 passing tests
 
+### `contracts/compute.js`
 ```js
 /**
  * @typedef {'healthy' | 'rate_limited' | 'down'} ProviderState
  * @typedef {'rotate' | 'single' | 'data-only'} ComputeMode
- * @typedef {'primary' | 'sharded' | 'replicated' | 'read-fallback'} DataStrategy
  *
  * @typedef {Object} BackendRequest
  * @property {string} path
@@ -274,7 +277,7 @@ The PWA is a separate project. BackendKit only provides the API.
  * @property {Record<string,string>} [headers]
  * @property {unknown} [body]
  * @property {Record<string,string>} [params]
- * @property {string} [auth]   — bearer token, attached by router if present
+ * @property {string} [instanceId]
  *
  * @typedef {Object} BackendResponse
  * @property {number} status
@@ -290,67 +293,17 @@ The PWA is a separate project. BackendKit only provides the API.
  * @property {(req: BackendRequest) => Promise<BackendResponse>} invoke
  * @property {() => Promise<boolean>} healthCheck
  *
- * @typedef {Object} DataQuery
- * @property {string} collection
- * @property {'list'|'get'|'create'|'update'|'delete'} action
- * @property {string} [id]
- * @property {unknown} [body]
- * @property {Record<string,string>} [filters]
- * @property {string} [sort]
- * @property {number} [page]
- * @property {number} [perPage]
- *
- * @typedef {Object} DataAdapter
- * @property {string} id
- * @property {string} name
- * @property {(query: DataQuery) => Promise<BackendResponse>} query
- * @property {() => Promise<boolean>} healthCheck
- *
- * @typedef {Object} SchemaEntry
- * @property {string} collection
- * @property {string} providerId
- *
- * @typedef {Object} DataRouterConfig
- * @property {DataStrategy} strategy
- * @property {string} defaultProviderId
- * @property {Record<string, string>} collections   — collection → providerId
- *
- * @typedef {Object} AuthCredentials
- * @property {string} [email]
- * @property {string} [password]
- * @property {string} [token]
- *
- * @typedef {Object} AuthUser
- * @property {string} id
- * @property {string} email
- * @property {Record<string,unknown>} [meta]
- *
- * @typedef {Object} AuthResult
- * @property {string} token
- * @property {AuthUser} user
- *
- * @typedef {Object} AuthAdapter
- * @property {string} id
- * @property {(creds: AuthCredentials) => Promise<AuthResult>} login
- * @property {(token: string) => Promise<AuthUser|null>} verify
- * @property {(token: string) => Promise<void>} logout
- * @property {(token: string) => Promise<AuthResult>} refresh
- *
  * @typedef {Object} RegistryEntry
  * @property {ComputeAdapter} adapter
  * @property {ProviderState} state
  * @property {number} failCount
+ *
+ * @typedef {Object} ComputeRouterConfig
+ * @property {ComputeMode} [mode]
+ * @property {number} [maxRetries]
+ * @property {number} [rateLimitCooldownMs]
  */
 ```
-
----
-
-## Phase 1 — ComputeRouter + Registry + Rotator
-
-**Files:** `src/registry.js`, `src/router.js`, `src/rotator.js`
-**Fake:** `adapters/compute/fake.js`
-**Tests:** `tests/phase1/router.test.js`
-**Exit criteria:** 28 passing tests
 
 ### `adapters/compute/fake.js`
 ```js
@@ -411,10 +364,39 @@ Router — data-only mode (3):
 
 ## Phase 2 — DataRouter + SchemaRegistry
 
+**Contracts first:** `contracts/data.js`
 **Files:** `src/data-router.js`, `src/schema-registry.js`
 **Fake:** `adapters/data/fake.js`
 **Tests:** `tests/phase2/data-router.test.js`
-**Exit criteria:** 24 passing tests
+**Exit criteria:** contracts parse + 24 passing tests
+
+### `contracts/data.js`
+```js
+/**
+ * @typedef {'primary' | 'sharded' | 'replicated' | 'read-fallback'} DataStrategy
+ *
+ * @typedef {Object} DataQuery
+ * @property {string} collection
+ * @property {'list'|'get'|'create'|'update'|'delete'} action
+ * @property {string} [id]
+ * @property {unknown} [body]
+ * @property {Record<string,string>} [filters]
+ * @property {string} [sort]
+ * @property {number} [page]
+ * @property {number} [perPage]
+ *
+ * @typedef {Object} DataAdapter
+ * @property {string} id
+ * @property {string} name
+ * @property {(query: DataQuery) => Promise<BackendResponse>} query
+ * @property {() => Promise<boolean>} healthCheck
+ *
+ * @typedef {Object} DataRouterConfig
+ * @property {DataStrategy} strategy
+ * @property {string} defaultProviderId
+ * @property {Record<string, string>} collections
+ */
+```
 
 ### `adapters/data/fake.js`
 ```js
@@ -484,9 +466,35 @@ DataRouter (11):
 
 ## Phase 3 — JWT Auth
 
+**Contracts first:** `contracts/auth.js`
 **Files:** `auth/jwt-adapter.js`
 **Tests:** `tests/phase3/auth.test.js`
-**Exit criteria:** 12 passing tests
+**Exit criteria:** contracts parse + 12 passing tests
+
+### `contracts/auth.js`
+```js
+/**
+ * @typedef {Object} AuthCredentials
+ * @property {string} [email]
+ * @property {string} [password]
+ *
+ * @typedef {Object} AuthUser
+ * @property {string} id
+ * @property {string} email
+ * @property {Record<string,unknown>} [meta]
+ *
+ * @typedef {Object} AuthResult
+ * @property {string} token
+ * @property {AuthUser} user
+ *
+ * @typedef {Object} AuthAdapter
+ * @property {string} id
+ * @property {(creds: AuthCredentials) => Promise<AuthResult>} login
+ * @property {(token: string) => Promise<AuthUser|null>} verify
+ * @property {(token: string) => Promise<void>} logout
+ * @property {(token: string) => Promise<AuthResult>} refresh
+ */
+```
 
 Uses `jose` (zero-dep Web Crypto wrapper, works on Vercel/CF/Node/Deno).
 
@@ -519,6 +527,31 @@ dataRouter called with correct query on login
 ---
 
 ## Phase 4 — Data Adapters
+
+**Contracts first:** `contracts/push.js` (new type introduced this phase for the reference app)
+**Note:** `DataAdapter` already defined in `contracts/data.js` — adapters implement that, no new compute contracts needed.
+
+### `contracts/push.js`
+```js
+/**
+ * @typedef {Object} PushSubscription
+ * @property {string} endpoint
+ * @property {string} p256dh
+ * @property {string} auth
+ *
+ * @typedef {Object} PushPayload
+ * @property {string} title
+ * @property {string} [body]
+ * @property {string} [url]
+ * @property {string} [icon]
+ *
+ * @typedef {Object} PushAdapter
+ * @property {(instanceId: string, sub: PushSubscription) => Promise<void>} subscribe
+ * @property {(instanceId: string) => Promise<void>} unsubscribe
+ * @property {(instanceId: string, payload: PushPayload) => Promise<void>} send
+ * @property {() => Promise<number>} sendDue
+ */
+```
 
 ### 4a — Turso (`adapters/data/turso.js`)
 **Exit criteria:** 12 tests
@@ -568,6 +601,8 @@ export function createNeonAdapter({ connectionString })
 
 ## Phase 5 — Compute Adapters
 
+**No new contracts.** `ComputeAdapter` already defined in `contracts/compute.js` — all adapters implement that interface.
+
 All follow identical shape: `{ id, name, priority, enabled, invoke(req), healthCheck() }`.
 
 ### 5a — Cloudflare Workers (`adapters/compute/cloudflare.js`) — 10 tests
@@ -608,8 +643,31 @@ export function createPocketbaseComputeAdapter({ url, priority, enabled })
 
 ## Phase 6 — Config Loader
 
+**Contracts first:** `contracts/config.js`
 **File:** `src/config-loader.js`
 **Tests:** `tests/phase6/config.test.js`
+
+### `contracts/config.js`
+```js
+/**
+ * @typedef {Object} ComputeProviderConfig
+ * @property {string} type
+ * @property {string} id
+ * @property {boolean} enabled
+ * @property {number} priority
+ * @property {Record<string,string>} [options]
+ *
+ * @typedef {Object} DataProviderConfig
+ * @property {string} type
+ * @property {string} id
+ * @property {Record<string,string>} [options]
+ *
+ * @typedef {Object} BackendKitConfig
+ * @property {{ mode: ComputeMode, providers: ComputeProviderConfig[], router: ComputeRouterConfig }} compute
+ * @property {{ strategy: DataStrategy, providers: DataProviderConfig[], schema: { default: string, collections: Record<string,string> } }} data
+ * @property {{ type: string, secret: string, expiresIn: string } | null} [auth]
+ */
+```
 **Exit criteria:** 20 passing tests
 
 ```js
@@ -706,16 +764,14 @@ Swap a compute provider: edit config. Rotate manually: `backendkit rotate`. Chan
 
 ## Session Entry Points
 
-| Phase | Deliverable | Tests |
-|-------|------------|-------|
-| 0 | `contracts.js` | 0 |
-| 1 | ComputeRouter + Registry + Rotator | 28 |
-| 2 | DataRouter + SchemaRegistry | 24 |
-| 3 | JWT Auth | 12 |
-| 4a | Turso data adapter | 12 |
-| 4b | Supabase data adapter | 12 |
-| 4c | PocketBase data adapter | 12 |
-| 4d | Neon data adapter | 8 |
-| 5a–e | All compute adapters | 44 |
-| 6 | Config loader | 20 |
-| 7 | CLI | manual |
+Each session opens by writing the contracts file first, then implements against it.
+
+| Phase | Contracts file | Deliverable | Tests |
+|-------|---------------|------------|-------|
+| 1 | `contracts/compute.js` | ComputeRouter + Registry + Rotator | 28 |
+| 2 | `contracts/data.js` | DataRouter + SchemaRegistry | 24 |
+| 3 | `contracts/auth.js` | JWT Auth adapter | 12 |
+| 4 | `contracts/push.js` | Data adapters: Turso, Supabase, PocketBase, Neon | 44 |
+| 5 | _(none — implements Phase 1 contracts)_ | Compute adapters: CF, Vercel, Netlify, SB Edge, PB | 44 |
+| 6 | `contracts/config.js` | Config loader | 20 |
+| 7 | _(none)_ | CLI | manual |
