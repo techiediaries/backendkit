@@ -19,7 +19,7 @@ Provider-agnostic backend kit with two independent routing layers:
 
 ## Status
 - [ ] Phase 0 — Contracts
-- [ ] Phase 1 — ComputeRouter + Registry + Rotator (28 tests)
+- [x] Phase 1 — ComputeRouter + Registry + Rotator (28/28 tests)
 - [ ] Phase 2 — DataRouter + SchemaRegistry (24 tests)
 - [ ] Phase 3 — JWT Auth (12 tests)
 - [ ] Phase 4 — Data adapters: Turso, Supabase, PocketBase, Neon (44 tests)
@@ -51,4 +51,4 @@ backendkit/
 ```
 
 ## Next session entry point
-Phase 0: write `contracts.js` — all JSDoc typedefs (see PLAN.md Phase 0).
+Phase 2: write `contracts/data.js`, then `adapters/data/fake.js`, then `src/schema-registry.js` + `src/data-router.js`. Target: 24 passing tests.
