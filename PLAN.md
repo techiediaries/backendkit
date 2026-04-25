@@ -1,122 +1,143 @@
-# BackendKit — Full Phase Plan
+# BackendKit — Full Phase Plan (v3)
 
-Provider-agnostic backend abstraction. One call interface; rotatable compute layer; swappable data/auth layer.
+One interface. Rotatable compute. Intelligent multi-provider data layer. All providers equal.
 
 ---
 
-## Architecture: Two Layers, Not One
-
-The critical distinction that makes rotation feasible:
+## Architecture
 
 ```
-App code
-  └─ router.call({ method, path, body, auth? })
+Client
+  └─ kit.call(request)
        │
-       ├─ COMPUTE LAYER (rotatable — stateless, pure function-as-a-service)
-       │    Router picks by priority, rotates on rate-limit
-       │    ├─ CloudflareAdapter   (priority 0 — 100k req/day free)
-       │    ├─ VercelAdapter       (priority 1 — 100 GB-hrs/month free)
-       │    └─ NetlifyAdapter      (priority 2 — 125k invocations/month free)
+       ├─ ComputeRouter  ◄── rotates on rate-limit, all providers equal
+       │    ├─ VercelAdapter
+       │    ├─ CloudflareAdapter
+       │    ├─ NetlifyAdapter
+       │    ├─ SupabaseEdgeFunctionAdapter
+       │    └─ PocketBaseAdapter  (no special status — just another compute option)
        │
-       └─ DATA LAYER (single active, swappable not rotatable)
-            ├─ PocketBaseAdapter   (self-hosted — owns the DB, unlimited)
-            └─ SupabaseAdapter     (managed — fallback if no self-hosting)
+       └─ DataRouter  ◄── intelligent, invisible to compute layer
+            ├─ SchemaRegistry  { collection → provider(s) }
+            ├─ TursoAdapter        (SQLite, global, free — best default)
+            ├─ SupabaseAdapter     (PostgreSQL + storage + auth)
+            ├─ NeonAdapter         (PostgreSQL serverless)
+            └─ PocketBaseAdapter   (self-hosted SQLite — also a data option)
 ```
 
-**Compute adapters** proxy requests to your deployed functions. They're stateless — rotate freely.
-**Data adapter** is your single source of truth. Swap at config level, but only one is active at a time.
-**PocketBase** is data-layer, not compute-layer. Cloudflare/Vercel functions call it as their database.
-
-Config controls which layer is active and which compute adapters are enabled.
+**Compute providers** are stateless API runners. They rotate freely.
+**Data providers** share data via the DataRouter. Compute providers call `kit.data.query()` — they never import a data adapter directly.
+**The DataRouter** maps collections to providers, handles routing strategy, and is invisible to both the compute layer and app code.
 
 ---
 
-## Rotation: What's Real
+## Why this works
 
-| What rotates | Why it works |
-|---|---|
-| Vercel ↔ Cloudflare ↔ Netlify | All stateless; all call same data layer |
-| Skip a provider via config | `enabled: false` removes it from the pool |
-| Single-provider mode | Set only one compute adapter; rotation disabled |
-| Data layer swap | Edit config; restart; zero app code changes |
+Every compute provider calls the same DataRouter endpoint. The DataRouter decides which physical DB to use. From the compute provider's perspective: "I call `data.query({ collection: 'posts' })` and get rows." It doesn't know or care if that's Turso, Supabase, or Neon.
 
-| What does NOT rotate |Why |
-|---|---|
-| PocketBase ↔ Supabase | Different databases; data not synced |
-| Auth state mid-session | Token from provider A is not valid at provider B |
+```
+Vercel function ──────────────────────────────────────────────────┐
+Cloudflare Worker ─────────────────────────────────────────────┐  │
+Netlify function ──────────────────────────────────────────────┼──┤
+                                                                ▼  ▼
+                                              DataRouter.query({ collection: 'posts' })
+                                                                │
+                                              SchemaRegistry: posts → TursoAdapter
+                                                                │
+                                                            Turso DB
+```
+
+Rotate the compute layer: zero impact on data.
+Swap a data provider: update config. Compute layer unaffected.
 
 ---
 
-## Auth: Minimalist + Swappable
+## Supabase — Both Layers
 
-Default auth is JWT — a shared secret, sign on login, verify on every request. No sessions, no cookies, no third-party service. One file, ~60 lines.
+Supabase appears in both layers with different roles:
 
-```
-AuthAdapter interface:
-  login(credentials)  → { token, user }
-  verify(token)       → { user } | null
-  logout(token)       → void   (no-op for JWT; for session-based: revoke)
-  refresh(token)      → { token }
-```
+| Role | Adapter | What it does |
+|---|---|---|
+| Compute | `SupabaseEdgeFunctionAdapter` | Invokes deployed Edge Functions (`/functions/v1/{name}`) |
+| Data | `SupabaseDataAdapter` | Queries via PostgREST (`/rest/v1/{table}`), Storage, and Auth APIs |
 
-**Built-in adapters (ascending complexity):**
-
-| Adapter | When to use |
-|---|---|
-| `JwtAuthAdapter` | Default. Stateless. Works across all compute providers. |
-| `PocketbaseAuthAdapter` | When PocketBase is your data layer (uses its built-in auth). |
-| `BetterAuthAdapter` | When you need OAuth2, magic links, sessions (plug-in later). |
-
-The compute adapter attaches `Authorization: Bearer <token>` to upstream requests. The deployed function verifies it with the same shared secret. Auth travels with the request — provider-agnostic.
+You can use Supabase for both, one, or neither — config controls it.
 
 ---
 
-## Config Design (final)
+## DataRouter — Routing Strategies
+
+Set per-collection or globally in config:
+
+| Strategy | Behaviour |
+|---|---|
+| `"primary"` | One provider handles all collections (default) |
+| `"sharded"` | Different collections on different providers (`posts` → Turso, `files` → Supabase) |
+| `"replicated"` | Writes go to all providers; reads from the first healthy one |
+| `"read-fallback"` | Reads try primary first; on failure, try secondary (no write replication) |
+
+The compute layer calls `dataRouter.query(request)` — strategy is invisible.
+
+---
+
+## Config Design
 
 ```json
 {
-  "mode": "rotate",
-  "compute": [
-    { "type": "cloudflare", "id": "cf-main",  "enabled": true,  "priority": 0, "workerUrl": "https://my.workers.dev", "apiToken": "${CF_TOKEN}" },
-    { "type": "vercel",     "id": "v-main",   "enabled": true,  "priority": 1, "projectUrl": "https://my.vercel.app", "token": "${VERCEL_TOKEN}" },
-    { "type": "netlify",    "id": "net-main", "enabled": false, "priority": 2, "siteUrl": "https://my.netlify.app",   "token": "${NETLIFY_TOKEN}" }
-  ],
+  "compute": {
+    "mode": "rotate",
+    "providers": [
+      { "type": "cloudflare", "id": "cf",      "enabled": true,  "priority": 0, "workerUrl": "...", "apiToken": "${CF_TOKEN}" },
+      { "type": "vercel",     "id": "vercel",  "enabled": true,  "priority": 1, "projectUrl": "...", "token": "${VERCEL_TOKEN}" },
+      { "type": "netlify",    "id": "netlify", "enabled": false, "priority": 2, "siteUrl": "...",    "token": "${NETLIFY_TOKEN}" },
+      { "type": "supabase-edge", "id": "sb-edge", "enabled": true, "priority": 3, "projectUrl": "...", "anonKey": "${SUPABASE_ANON_KEY}" },
+      { "type": "pocketbase", "id": "pb",      "enabled": true,  "priority": 4, "url": "..." }
+    ],
+    "router": { "maxRetries": 3, "rateLimitCooldownMs": 60000 }
+  },
   "data": {
-    "type": "pocketbase",
-    "url": "https://my-pb.fly.dev",
-    "email": "${PB_EMAIL}",
-    "password": "${PB_PASSWORD}"
+    "strategy": "sharded",
+    "providers": [
+      { "type": "turso",     "id": "turso-main", "url": "${TURSO_URL}", "authToken": "${TURSO_TOKEN}" },
+      { "type": "supabase",  "id": "sb-data",    "projectUrl": "...",   "anonKey": "${SUPABASE_ANON_KEY}" },
+      { "type": "pocketbase","id": "pb-data",    "url": "...",          "email": "${PB_EMAIL}", "password": "${PB_PASSWORD}" }
+    ],
+    "schema": {
+      "default": "turso-main",
+      "collections": {
+        "files":    "sb-data",
+        "sessions": "turso-main",
+        "posts":    "turso-main"
+      }
+    }
   },
   "auth": {
     "type": "jwt",
     "secret": "${JWT_SECRET}",
     "expiresIn": "7d"
-  },
-  "router": {
-    "maxRetries": 3,
-    "rateLimitCooldownMs": 60000
   }
 }
 ```
 
-**`mode` values:**
-- `"rotate"` — use first healthy compute adapter; auto-promote on rate-limit (default)
-- `"single"` — use only the first `enabled: true` adapter; no rotation
-- `"data-only"` — skip compute layer; route all calls directly to data adapter
+**Compute `mode` values:**
+- `"rotate"` — first healthy, auto-promote on rate-limit
+- `"single"` — first enabled only, throws on failure, no rotation
+- `"data-only"` — no compute providers used; app calls DataRouter directly
 
-**`enabled: false`** removes a provider from the pool entirely. It won't be tried even as a fallback.
+**`enabled: false`** — completely excluded from pool, not even as fallback
 
 ---
 
-## Phase 0 — Contracts (no logic, no I/O)
+## Phase 0 — Contracts
 
 **File:** `contracts.js`
-**Exit criteria:** file parses with zero errors. No tests.
+**Exit criteria:** parses with zero errors, no tests needed
 
 ```js
 /**
  * @typedef {'healthy' | 'rate_limited' | 'down'} ProviderState
- * @typedef {'rotate' | 'single' | 'data-only'} RouterMode
+ * @typedef {'rotate' | 'single' | 'data-only'} ComputeMode
+ * @typedef {'primary' | 'sharded' | 'replicated' | 'read-fallback'} DataStrategy
  *
  * @typedef {Object} BackendRequest
  * @property {string} path
@@ -124,6 +145,7 @@ The compute adapter attaches `Authorization: Bearer <token>` to upstream request
  * @property {Record<string,string>} [headers]
  * @property {unknown} [body]
  * @property {Record<string,string>} [params]
+ * @property {string} [auth]   — bearer token, attached by router if present
  *
  * @typedef {Object} BackendResponse
  * @property {number} status
@@ -139,11 +161,30 @@ The compute adapter attaches `Authorization: Bearer <token>` to upstream request
  * @property {(req: BackendRequest) => Promise<BackendResponse>} invoke
  * @property {() => Promise<boolean>} healthCheck
  *
+ * @typedef {Object} DataQuery
+ * @property {string} collection
+ * @property {'list'|'get'|'create'|'update'|'delete'} action
+ * @property {string} [id]
+ * @property {unknown} [body]
+ * @property {Record<string,string>} [filters]
+ * @property {string} [sort]
+ * @property {number} [page]
+ * @property {number} [perPage]
+ *
  * @typedef {Object} DataAdapter
  * @property {string} id
  * @property {string} name
- * @property {(req: BackendRequest) => Promise<BackendResponse>} invoke
+ * @property {(query: DataQuery) => Promise<BackendResponse>} query
  * @property {() => Promise<boolean>} healthCheck
+ *
+ * @typedef {Object} SchemaEntry
+ * @property {string} collection
+ * @property {string} providerId
+ *
+ * @typedef {Object} DataRouterConfig
+ * @property {DataStrategy} strategy
+ * @property {string} defaultProviderId
+ * @property {Record<string, string>} collections   — collection → providerId
  *
  * @typedef {Object} AuthCredentials
  * @property {string} [email]
@@ -170,26 +211,21 @@ The compute adapter attaches `Authorization: Bearer <token>` to upstream request
  * @property {ComputeAdapter} adapter
  * @property {ProviderState} state
  * @property {number} failCount
- *
- * @typedef {Object} RouterConfig
- * @property {RouterMode} [mode]
- * @property {number} [maxRetries]
- * @property {number} [rateLimitCooldownMs]
  */
 ```
 
 ---
 
-## Phase 1 — Core Router + Registry + Rotator (pure logic)
+## Phase 1 — ComputeRouter + Registry + Rotator
 
 **Files:** `src/registry.js`, `src/router.js`, `src/rotator.js`
-**Fake adapter:** `adapters/fake.js`
-**Test file:** `tests/phase1/router.test.js`
+**Fake:** `adapters/compute/fake.js`
+**Tests:** `tests/phase1/router.test.js`
 **Exit criteria:** 28 passing tests
 
-### `adapters/fake.js`
+### `adapters/compute/fake.js`
 ```js
-export function makeFakeComputeAdapter({ id = 'fake', priority = 0, enabled = true, response = {}, failWith = null } = {}) {
+export function makeFakeComputeAdapter({ id = 'fake', priority = 0, enabled = true, failWith = null, response = {} } = {}) {
   return {
     id, name: `Fake(${id})`, priority, enabled,
     async invoke() {
@@ -201,273 +237,341 @@ export function makeFakeComputeAdapter({ id = 'fake', priority = 0, enabled = tr
 }
 ```
 
-### `src/registry.js`
-- `createRegistry()` → `{ add, remove, get, list, setState, getState }`
-- `list()` returns only `enabled: true` adapters, sorted by priority ascending
-
-### `src/router.js`
-- `createRouter(registry, dataAdapter, config)` → `{ call(request) }`
-- `mode: 'rotate'` — picks first healthy compute adapter; rotates on `providerSignal`
-- `mode: 'single'` — always uses first enabled adapter; throws if it fails (no rotation)
-- `mode: 'data-only'` — skips registry; calls `dataAdapter.invoke(request)` directly
-
-### `src/rotator.js`
-- `createRotator(registry)` → `{ markLimited, markDown, markHealthy, nextHealthy }`
-
 ### Test cases (28)
 ```
 Registry (8):
   add → list contains entry
-  add disabled adapter → list excludes it
-  remove → list no longer contains
-  setState rate_limited → getState returns rate_limited
-  list sorted by priority
-  list only returns enabled adapters
+  disabled adapter → excluded from list
+  remove → gone from list
+  setState rate_limited → persists
+  list sorted by priority ascending
+  list only enabled adapters
   get unknown id → null
   add duplicate id → throws
 
 Rotator (6):
-  markLimited → state is rate_limited
-  markDown → state is down
-  markHealthy → state is healthy
+  markLimited → state rate_limited
+  markDown → state down
+  markHealthy → state healthy
   nextHealthy skips rate_limited
   nextHealthy skips down
-  nextHealthy returns null when all unavailable
+  all unavailable → returns null
 
 Router — rotate mode (8):
-  calls priority-0 adapter first
-  on rate_limited signal → rotates to next
-  on down signal → rotates to next
-  all adapters limited → throws ProviderExhaustedError
+  picks priority-0 first
+  rotates on rate_limited signal
+  rotates on down signal
+  all limited → throws ProviderExhaustedError
   maxRetries respected
   request passed through unchanged
-  marks adapter rate_limited after signal
+  marks adapter after signal
+  response returned as-is
 
 Router — single mode (3):
   uses first enabled adapter only
-  does not rotate on rate_limited
-  throws on failure (no fallback)
+  no rotation on rate_limited
+  throws immediately on failure
 
 Router — data-only mode (3):
-  bypasses compute registry
-  calls dataAdapter.invoke directly
-  returns dataAdapter response
+  bypasses compute registry entirely
+  calls dataRouter.query directly
+  returns dataRouter response
 ```
 
 ---
 
-## Phase 2 — Minimalist JWT Auth
+## Phase 2 — DataRouter + SchemaRegistry
 
-**File:** `auth/jwt-adapter.js`
-**Test file:** `tests/phase2/auth.test.js`
-**Exit criteria:** 16 passing tests
+**Files:** `src/data-router.js`, `src/schema-registry.js`
+**Fake:** `adapters/data/fake.js`
+**Tests:** `tests/phase2/data-router.test.js`
+**Exit criteria:** 24 passing tests
+
+### `adapters/data/fake.js`
+```js
+export function makeFakeDataAdapter({ id = 'fake-data', responses = {} } = {}) {
+  return {
+    id, name: `FakeData(${id})`,
+    async query({ collection, action, id: recordId }) {
+      const key = `${collection}.${action}${recordId ? `.${recordId}` : ''}`
+      return responses[key] ?? { status: 200, data: [] }
+    },
+    async healthCheck() { return true }
+  }
+}
+```
+
+### `src/schema-registry.js`
+- `createSchemaRegistry(config)` → `{ resolve(collection) → DataAdapter }`
+- `strategy: 'primary'` → always returns default provider
+- `strategy: 'sharded'` → returns collection-specific provider; falls back to default
+- `strategy: 'replicated'` → returns all providers (for writes) or first healthy (for reads)
+- `strategy: 'read-fallback'` → returns primary; if down, returns first healthy secondary
+
+### `src/data-router.js`
+- `createDataRouter(schemaRegistry, adapters)` → `{ query(dataQuery) }`
+- Delegates to adapter resolved by schema registry
+- `replicated` strategy: write dispatches to all adapters, awaits all, returns first success
+- `replicated` read: tries adapters in order, returns first success
+
+### Test cases (24)
+```
+SchemaRegistry — primary (3):
+  all collections resolve to default provider
+  unknown collection resolves to default
+  healthCheck false on default → still returns it (routing not health-check)
+
+SchemaRegistry — sharded (4):
+  mapped collection → correct provider
+  unmapped collection → default provider
+  multiple collections → correct providers each
+  unknown provider id in schema → throws on init
+
+SchemaRegistry — replicated (3):
+  resolve returns all providers
+  write dispatches to all
+  read returns first healthy
+
+SchemaRegistry — read-fallback (3):
+  healthy primary → returns primary
+  primary down → returns secondary
+  all down → throws
+
+DataRouter (11):
+  query dispatched to resolved adapter
+  list action passes filters/sort/page
+  get action passes id
+  create action passes body
+  update action passes id + body
+  delete action passes id
+  response returned as-is
+  replicated write → dispatched to all adapters
+  replicated write → returns first success
+  replicated read → first healthy adapter used
+  sharded → different collections hit different adapters
+```
+
+---
+
+## Phase 3 — JWT Auth
+
+**Files:** `auth/jwt-adapter.js`
+**Tests:** `tests/phase3/auth.test.js`
+**Exit criteria:** 12 passing tests
+
+Uses `jose` (zero-dep Web Crypto wrapper, works on Vercel/CF/Node/Deno).
 
 ```js
-export function createJwtAuthAdapter({ secret, expiresIn = '7d' })
-// Returns AuthAdapter
+export function createJwtAuthAdapter({ secret, expiresIn = '7d', dataRouter })
+// dataRouter used only for login credential validation (checks users collection)
 ```
 
-### Internals (no external JWT library — use Web Crypto API or `jose`)
-- `login({ email, password })` → validates against data adapter's `/api/auth` path → signs JWT → returns `{ token, user }`
-- `verify(token)` → validates signature + expiry → returns `AuthUser` or `null`
-- `logout(token)` → no-op for stateless JWT (returns void)
-- `refresh(token)` → verifies old token → issues new one with fresh expiry
+- `login({ email, password })` → validates against `dataRouter.query({ collection: 'users', action: 'list', filters: { email } })` → signs JWT
+- `verify(token)` → validates signature + expiry → returns `AuthUser | null`
+- `logout(token)` → no-op (stateless JWT)
+- `refresh(token)` → verify old → issue new
 
-### How it attaches to requests
-The router checks `request.auth` (a token string). If present, the compute adapter injects `Authorization: Bearer <token>` into the upstream call. No auth logic in the router itself — auth is a decorator.
-
-### PocketbaseAuthAdapter (`auth/pocketbase-auth-adapter.js`)
-- Thin wrapper around PocketBase's `/api/admins/auth-with-password` and `/api/collections/users/auth-with-password`
-- Delegates `verify` to PocketBase's `/api/collections/users/auth-refresh`
-- Drop-in replacement for JwtAuthAdapter
-
-### Test cases (16)
+### Test cases (12)
 ```
-JWT adapter (10):
-  login with valid creds → returns token + user
-  login with bad creds → throws AuthError
-  verify valid token → returns user
-  verify expired token → returns null
-  verify tampered token → returns null
-  verify missing token → returns null
-  logout → returns void (no throw)
-  refresh valid token → returns new token
-  refresh expired token → throws
-  token contains user id and email
-
-PocketbaseAuthAdapter (6):
-  login delegates to PocketBase auth endpoint
-  verify delegates to auth-refresh endpoint
-  verify on 401 → returns null
-  logout is no-op
-  refresh delegates correctly
-  network error → throws AuthError
+login valid creds → token + user
+login bad creds → throws AuthError
+verify valid → returns user
+verify expired → null
+verify tampered → null
+verify missing → null
+logout → void, no throw
+refresh valid → new token
+refresh expired → throws
+token payload contains id + email
+token expiry respected
+dataRouter called with correct query on login
 ```
 
 ---
 
-## Phase 3 — PocketBase Data Adapter
+## Phase 4 — Data Adapters
 
-**File:** `adapters/data/pocketbase.js`
-**Test file:** `tests/phase3/pocketbase.test.js`
-**Exit criteria:** 14 passing tests
+### 4a — Turso (`adapters/data/turso.js`)
+**Exit criteria:** 12 tests
+
+```js
+export function createTursoAdapter({ url, authToken })
+```
+- Uses `@libsql/client` (Turso's official JS client)
+- Maps `DataQuery` → SQL: list → `SELECT`, get → `SELECT WHERE id=`, create → `INSERT`, update → `UPDATE`, delete → `DELETE`
+- `filters` → `WHERE` clauses (safe parameterised)
+- `429` or quota error → `providerSignal: 'rate_limited'`
+- Network error → `providerSignal: 'down'`
+- `healthCheck()` runs `SELECT 1`
+
+### 4b — Supabase Data (`adapters/data/supabase.js`)
+**Exit criteria:** 12 tests
+
+```js
+export function createSupabaseDataAdapter({ projectUrl, anonKey, serviceKey })
+```
+- Uses PostgREST REST API: `GET /rest/v1/{table}`, `POST`, `PATCH`, `DELETE`
+- Headers: `apikey: ${anonKey}`, `Authorization: Bearer ${serviceKey}`
+- `PostgREST` filters: `?column=eq.value` syntax from `DataQuery.filters`
+- Supabase Storage: `files` collection → Storage API (`/storage/v1/object/...`)
+- `429` → `providerSignal: 'rate_limited'`
+
+### 4c — PocketBase Data (`adapters/data/pocketbase.js`)
+**Exit criteria:** 12 tests
 
 ```js
 export function createPocketbaseDataAdapter({ url, email, password })
-// Returns DataAdapter
 ```
-
-### Capabilities
-- CRUD on any collection (`/api/collections/{name}/records`)
-- Translates HTTP 429 → `providerSignal: 'rate_limited'`
-- Translates network error → `providerSignal: 'down'`
-- `healthCheck()` pings `/api/health`
+- `/api/collections/{collection}/records`
 - Auto-reauth on 401
+- `429` → `providerSignal: 'rate_limited'`
 
-### Request path mapping
-```
-GET  /api/{collection}       → list records  (supports ?filter=, ?sort=, ?page=)
-GET  /api/{collection}/{id}  → single record
-POST /api/{collection}       → create
-PATCH /api/{collection}/{id} → update
-DELETE /api/{collection}/{id}→ delete
-```
-
-### Test cases (14)
-```
-healthCheck true on 200
-healthCheck false on error
-GET list maps correctly
-GET single maps correctly
-POST with body
-PATCH with body
-DELETE maps correctly
-auth token attached after login
-401 triggers re-auth once
-429 → providerSignal: rate_limited
-500 → providerSignal: down
-network error → providerSignal: down
-response data passed through
-query params forwarded on GET
-```
-
----
-
-## Phase 4 — Cloudflare Workers Compute Adapter
-
-**File:** `adapters/compute/cloudflare.js`
-**Test file:** `tests/phase4/cloudflare.test.js`
-**Exit criteria:** 10 passing tests
+### 4d — Neon (`adapters/data/neon.js`)
+**Exit criteria:** 8 tests
 
 ```js
-export function createCloudflareAdapter({ workerUrl, apiToken, priority = 0, enabled = true })
+export function createNeonAdapter({ connectionString })
 ```
+- Uses `@neondatabase/serverless` (HTTP-mode PostgreSQL, works on edge runtimes)
+- Same SQL mapping as Turso adapter
 
-- Proxies requests to deployed Worker URL
+---
+
+## Phase 5 — Compute Adapters
+
+All follow identical shape: `{ id, name, priority, enabled, invoke(req), healthCheck() }`.
+
+### 5a — Cloudflare Workers (`adapters/compute/cloudflare.js`) — 10 tests
+```js
+export function createCloudflareAdapter({ workerUrl, apiToken, priority, enabled })
+```
 - `429` → `providerSignal: 'rate_limited'`
-- Network error → `providerSignal: 'down'`
-- `healthCheck()` pings `${workerUrl}/health`
+- Pings `${workerUrl}/_health`
+
+### 5b — Vercel (`adapters/compute/vercel.js`) — 10 tests
+```js
+export function createVercelAdapter({ projectUrl, token, priority, enabled })
+```
+- `X-RateLimit-Remaining: 0` → `providerSignal: 'rate_limited'`
+- Pings `${projectUrl}/api/_health`
+
+### 5c — Netlify (`adapters/compute/netlify.js`) — 8 tests
+```js
+export function createNetlifyAdapter({ siteUrl, token, priority, enabled })
+```
+- Function path prefix: `/.netlify/functions/`
+
+### 5d — Supabase Edge Functions (`adapters/compute/supabase-edge.js`) — 8 tests
+```js
+export function createSupabaseEdgeAdapter({ projectUrl, anonKey, priority, enabled })
+```
+- Function path prefix: `/functions/v1/`
+- Auth: `Authorization: Bearer ${anonKey}`
+
+### 5e — PocketBase compute (`adapters/compute/pocketbase.js`) — 8 tests
+```js
+export function createPocketbaseComputeAdapter({ url, priority, enabled })
+```
+- Proxies to PocketBase's custom API routes (`/api/...`)
+- Same rate-limit / down detection pattern
 
 ---
 
-## Phase 5 — Vercel + Netlify Compute Adapters
-
-**Files:** `adapters/compute/vercel.js`, `adapters/compute/netlify.js`
-**Exit criteria:** 8 tests each (16 total)
-
-Both follow the same shape as CloudflareAdapter. Differences:
-- **Vercel:** Bearer token auth; detect `X-RateLimit-Remaining: 0` header
-- **Netlify:** `/.netlify/functions/{name}` path prefix; `x-ratelimit-remaining` header
-
----
-
-## Phase 6 — Supabase Data Adapter
-
-**File:** `adapters/data/supabase.js`
-**Exit criteria:** 10 passing tests
-
-Drop-in replacement for PocketbaseDataAdapter. Targets PostgREST API.
-Path mapping: `/api/{table}` → `https://{project}.supabase.co/rest/v1/{table}`
-Auth: `apikey` + `Authorization: Bearer` headers.
-
----
-
-## Phase 7 — Config Loader
+## Phase 6 — Config Loader
 
 **File:** `src/config-loader.js`
-**Test file:** `tests/phase7/config.test.js`
-**Exit criteria:** 18 passing tests
+**Tests:** `tests/phase6/config.test.js`
+**Exit criteria:** 20 passing tests
 
 ```js
 export async function loadConfig(pathOrObject)
-// Returns { router, dataAdapter, authAdapter }
+// Returns { computeRouter, dataRouter, authAdapter }
 ```
 
-- Resolves `${ENV_VAR}` placeholders
-- Validates required fields per type
-- Respects `enabled: false` (skips adapter instantiation entirely)
-- `mode: 'single'` — wires only the first enabled compute adapter
-- `mode: 'data-only'` — skips compute adapters entirely
-- Unknown type → throws with list of valid types
+- Resolves `${ENV_VAR}` placeholders from `process.env`
+- `enabled: false` → adapter not instantiated at all
+- Validates required fields per `type`; unknown type throws with valid-types list
+- Wires `dataRouter` into `authAdapter` (auth uses data layer for user lookup)
+- `compute.mode: 'data-only'` → computeRouter is null; only dataRouter + authAdapter returned
 
-### Test cases (18)
+### Test cases (20)
 ```
 parses valid config
 resolves env vars
-throws on missing required field
-throws on unknown compute type
-throws on unknown data type
-throws on unknown auth type
-enabled: false → adapter not in registry
-mode: single → one compute adapter wired
-mode: data-only → no compute adapters wired
+missing env var → throws with var name
+enabled: false → adapter absent from registry
+mode: single → one compute adapter
+mode: data-only → computeRouter is null
 mode: rotate → all enabled adapters wired
+unknown compute type → throws
+unknown data type → throws
+unknown auth type → throws
+schema registry wired with correct strategy
+sharded schema maps collections correctly
+replicated strategy instantiated correctly
+auth adapter receives dataRouter reference
 priority order preserved
-router config (maxRetries etc) applied
-auth adapter instantiated correctly
-data adapter instantiated correctly
-empty compute array + data-only mode → valid
-missing auth block → no auth adapter (null)
-config object accepted directly (not just path)
-env var missing → throws with var name
+multiple data providers instantiated
+missing auth block → authAdapter is null
+data strategy: primary → single provider
+config object (not path) accepted
+malformed JSON → throws with path
 ```
 
 ---
 
-## Phase 8 — CLI
+## Phase 7 — CLI
 
 **File:** `cli/index.js`
-**Exit criteria:** manual smoke test
+**Exit criteria:** manual smoke tests
 
 ```bash
-backendkit status               # table: all providers, state, health
-backendkit call GET /api/users  # invoke through router, print JSON
-backendkit check <id>           # run healthCheck on one provider
-backendkit rotate               # manually promote to next healthy compute adapter
-backendkit config validate      # validate backendkit.config.json
+backendkit status                   # all compute providers + data providers: state, health
+backendkit call GET /api/posts      # invoke through compute router, print JSON
+backendkit data list posts          # query DataRouter directly (bypasses compute)
+backendkit check compute <id>       # healthCheck on one compute provider
+backendkit check data <id>          # healthCheck on one data provider
+backendkit rotate                   # manually promote to next healthy compute provider
+backendkit config validate          # validate backendkit.config.json
+```
+
+Status output:
+```
+COMPUTE
+Provider          Priority  State          Health
+──────────────── ─────────  ─────────────  ──────
+cf                0         healthy        ✓
+vercel            1         rate_limited   ✗  (cooldown: 42s)
+netlify           2         disabled       —
+sb-edge           3         healthy        ✓
+
+DATA (strategy: sharded)
+Provider          Collections            Health
+──────────────── ──────────────────────  ──────
+turso-main        posts, sessions, *     ✓
+sb-data           files                  ✓
 ```
 
 ---
 
-## What Never Changes (App Code)
+## App Code (never changes)
 
 ```js
 import { loadConfig } from 'backendkit/src/config-loader.js'
 
-const { router, authAdapter } = await loadConfig('./backendkit.config.json')
+const { computeRouter, dataRouter, authAdapter } = await loadConfig('./backendkit.config.json')
 
-// Login
+// Auth
 const { token } = await authAdapter.login({ email: 'x@x.com', password: '...' })
 
-// Authenticated call — router picks the best compute adapter automatically
-const result = await router.call({
-  method: 'GET',
-  path: '/api/posts',
-  auth: token
-})
+// API call — goes through best available compute provider
+const result = await computeRouter.call({ method: 'GET', path: '/api/posts', auth: token })
+
+// Direct data query — bypasses compute, hits DataRouter
+const posts = await dataRouter.query({ collection: 'posts', action: 'list', filters: { published: 'true' } })
 ```
 
-Swap providers: edit `backendkit.config.json`. Enable/disable: flip `"enabled"`. Single vs rotate: change `"mode"`. Zero app code changes.
+Swap a compute provider: edit config. Rotate manually: `backendkit rotate`. Change data strategy: edit config. Zero app code changes.
 
 ---
 
@@ -476,11 +580,13 @@ Swap providers: edit `backendkit.config.json`. Enable/disable: flip `"enabled"`.
 | Phase | Deliverable | Tests |
 |-------|------------|-------|
 | 0 | `contracts.js` | 0 |
-| 1 | registry + router + rotator | 28 |
-| 2 | JWT auth + PocketBase auth adapter | 16 |
-| 3 | PocketBase data adapter | 14 |
-| 4 | Cloudflare compute adapter | 10 |
-| 5 | Vercel + Netlify compute adapters | 16 |
-| 6 | Supabase data adapter | 10 |
-| 7 | Config loader | 18 |
-| 8 | CLI | manual |
+| 1 | ComputeRouter + Registry + Rotator | 28 |
+| 2 | DataRouter + SchemaRegistry | 24 |
+| 3 | JWT Auth | 12 |
+| 4a | Turso data adapter | 12 |
+| 4b | Supabase data adapter | 12 |
+| 4c | PocketBase data adapter | 12 |
+| 4d | Neon data adapter | 8 |
+| 5a–e | All compute adapters | 44 |
+| 6 | Config loader | 20 |
+| 7 | CLI | manual |

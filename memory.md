@@ -1,29 +1,31 @@
 # BackendKit — Project Memory
 
 ## What it is
-Provider-agnostic backend abstraction with two distinct layers:
-- **Compute layer** (rotatable): Cloudflare Workers, Vercel, Netlify — stateless, proxy requests, share a data source
-- **Data layer** (single active, swappable): PocketBase self-hosted, Supabase
-- **Auth layer** (swappable): JWT (default, stateless), PocketBase auth, BetterAuth
+Provider-agnostic backend kit with two independent routing layers:
 
-## Key insight
-PocketBase is **data layer**, not compute layer. Rotation only works for stateless compute providers. You can swap the data layer but not rotate it.
+**Compute layer** (rotatable): Cloudflare Workers, Vercel, Netlify, Supabase Edge Functions, PocketBase API — all equal, stateless, rotate on rate-limit.
+
+**Data layer** (intelligent, multi-provider): Turso, Supabase (PostgreSQL), PocketBase (SQLite), Neon. A DataRouter + SchemaRegistry routes queries to the right provider based on collection mapping and strategy — invisible to compute layer and app code.
+
+**Auth**: JWT default (stateless, shared secret, works on all compute providers). Swappable via config.
+
+## Key decisions
+- All compute providers are equal — PocketBase has no special status
+- DataRouter strategy per config: `primary`, `sharded`, `replicated`, `read-fallback`
+- Supabase appears in BOTH layers: Edge Functions (compute) + PostgREST (data)
+- App code only calls `computeRouter.call()` or `dataRouter.query()` — never imports adapters
+- `enabled: false` removes a provider entirely
+- `mode: 'single'` disables rotation; `mode: 'data-only'` skips compute entirely
 
 ## Status
-- [ ] Phase 0 — Contracts (`contracts.js`)
-- [ ] Phase 1 — Core Router + Registry + Rotator (28 tests)
-- [ ] Phase 2 — JWT Auth + PocketBase auth adapter (16 tests)
-- [ ] Phase 3 — PocketBase data adapter (14 tests)
-- [ ] Phase 4 — Cloudflare Workers compute adapter (10 tests)
-- [ ] Phase 5 — Vercel + Netlify compute adapters (16 tests)
-- [ ] Phase 6 — Supabase data adapter (10 tests)
-- [ ] Phase 7 — Config loader (18 tests)
-- [ ] Phase 8 — CLI (manual)
-
-## Router modes (via config)
-- `"rotate"` — use first healthy compute adapter, auto-promote on rate-limit (default)
-- `"single"` — use only first enabled adapter, no rotation
-- `"data-only"` — skip compute layer, call data adapter directly
+- [ ] Phase 0 — Contracts
+- [ ] Phase 1 — ComputeRouter + Registry + Rotator (28 tests)
+- [ ] Phase 2 — DataRouter + SchemaRegistry (24 tests)
+- [ ] Phase 3 — JWT Auth (12 tests)
+- [ ] Phase 4 — Data adapters: Turso, Supabase, PocketBase, Neon (44 tests)
+- [ ] Phase 5 — Compute adapters: CF, Vercel, Netlify, Supabase Edge, PocketBase (44 tests)
+- [ ] Phase 6 — Config loader (20 tests)
+- [ ] Phase 7 — CLI (manual)
 
 ## File layout (target)
 ```
@@ -31,25 +33,22 @@ backendkit/
   contracts.js
   src/
     registry.js
-    router.js
+    router.js          (compute router)
     rotator.js
+    data-router.js
+    schema-registry.js
     config-loader.js
   adapters/
     compute/
-      cloudflare.js
-      vercel.js
-      netlify.js
-      fake.js
+      cloudflare.js  vercel.js  netlify.js  supabase-edge.js  pocketbase.js  fake.js
     data/
-      pocketbase.js
-      supabase.js
+      turso.js  supabase.js  pocketbase.js  neon.js  fake.js
   auth/
     jwt-adapter.js
-    pocketbase-auth-adapter.js
   cli/index.js
-  tests/phase1/ … phase8/
+  tests/phase1/ … phase7/
   backendkit.config.json
 ```
 
 ## Next session entry point
-Phase 0: write `contracts.js` with all JSDoc typedefs (see PLAN.md Phase 0 section).
+Phase 0: write `contracts.js` — all JSDoc typedefs (see PLAN.md Phase 0).
