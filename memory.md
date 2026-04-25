@@ -20,7 +20,7 @@ Provider-agnostic backend kit with two independent routing layers:
 ## Status
 - [ ] Phase 0 — Contracts
 - [x] Phase 1 — ComputeRouter + Registry + Rotator (28/28 tests)
-- [ ] Phase 2 — DataRouter + SchemaRegistry (24 tests)
+- [x] Phase 2 — DataRouter + SchemaRegistry (24/24 tests)
 - [ ] Phase 3 — JWT Auth (12 tests)
 - [ ] Phase 4 — Data adapters: Turso, Supabase, PocketBase, Neon (44 tests)
 - [ ] Phase 5 — Compute adapters: CF, Vercel, Netlify, Supabase Edge, PocketBase (44 tests)
@@ -51,4 +51,5 @@ backendkit/
 ```
 
 ## Next session entry point
-Phase 2: write `contracts/data.js`, then `adapters/data/fake.js`, then `src/schema-registry.js` + `src/data-router.js`. Target: 24 passing tests.
+Phase 3: write `contracts/auth.js`, then `auth/jwt-adapter.js`. Target: 12 passing tests.
+Install `jose` (`npm install jose`) — zero-dep Web Crypto JWT, works on all edge runtimes.
