@@ -1,40 +1,125 @@
 # BackendKit — Full Phase Plan
 
-Provider-agnostic backend abstraction. One call interface; any provider; automatic rotation on rate-limit.
+Provider-agnostic backend abstraction. One call interface; rotatable compute layer; swappable data/auth layer.
 
 ---
 
-## The Core Abstraction
+## Architecture: Two Layers, Not One
+
+The critical distinction that makes rotation feasible:
 
 ```
 App code
-  └─ BackendKit.call(request)
-       └─ Router
-            ├─ picks best available adapter (by priority + health)
-            └─ on RATE_LIMITED/DOWN → Rotator promotes next adapter
-                 ├─ PocketbaseAdapter  (self-hosted)
-                 ├─ VercelAdapter      (free tier)
-                 ├─ CloudflareAdapter  (free tier)
-                 ├─ NetlifyAdapter     (free tier)
-                 └─ RailwayAdapter     (free tier)
+  └─ router.call({ method, path, body, auth? })
+       │
+       ├─ COMPUTE LAYER (rotatable — stateless, pure function-as-a-service)
+       │    Router picks by priority, rotates on rate-limit
+       │    ├─ CloudflareAdapter   (priority 0 — 100k req/day free)
+       │    ├─ VercelAdapter       (priority 1 — 100 GB-hrs/month free)
+       │    └─ NetlifyAdapter      (priority 2 — 125k invocations/month free)
+       │
+       └─ DATA LAYER (single active, swappable not rotatable)
+            ├─ PocketBaseAdapter   (self-hosted — owns the DB, unlimited)
+            └─ SupabaseAdapter     (managed — fallback if no self-hosting)
 ```
 
-App code never imports an adapter directly. It only calls `BackendKit.call()`.
+**Compute adapters** proxy requests to your deployed functions. They're stateless — rotate freely.
+**Data adapter** is your single source of truth. Swap at config level, but only one is active at a time.
+**PocketBase** is data-layer, not compute-layer. Cloudflare/Vercel functions call it as their database.
+
+Config controls which layer is active and which compute adapters are enabled.
+
+---
+
+## Rotation: What's Real
+
+| What rotates | Why it works |
+|---|---|
+| Vercel ↔ Cloudflare ↔ Netlify | All stateless; all call same data layer |
+| Skip a provider via config | `enabled: false` removes it from the pool |
+| Single-provider mode | Set only one compute adapter; rotation disabled |
+| Data layer swap | Edit config; restart; zero app code changes |
+
+| What does NOT rotate |Why |
+|---|---|
+| PocketBase ↔ Supabase | Different databases; data not synced |
+| Auth state mid-session | Token from provider A is not valid at provider B |
+
+---
+
+## Auth: Minimalist + Swappable
+
+Default auth is JWT — a shared secret, sign on login, verify on every request. No sessions, no cookies, no third-party service. One file, ~60 lines.
+
+```
+AuthAdapter interface:
+  login(credentials)  → { token, user }
+  verify(token)       → { user } | null
+  logout(token)       → void   (no-op for JWT; for session-based: revoke)
+  refresh(token)      → { token }
+```
+
+**Built-in adapters (ascending complexity):**
+
+| Adapter | When to use |
+|---|---|
+| `JwtAuthAdapter` | Default. Stateless. Works across all compute providers. |
+| `PocketbaseAuthAdapter` | When PocketBase is your data layer (uses its built-in auth). |
+| `BetterAuthAdapter` | When you need OAuth2, magic links, sessions (plug-in later). |
+
+The compute adapter attaches `Authorization: Bearer <token>` to upstream requests. The deployed function verifies it with the same shared secret. Auth travels with the request — provider-agnostic.
+
+---
+
+## Config Design (final)
+
+```json
+{
+  "mode": "rotate",
+  "compute": [
+    { "type": "cloudflare", "id": "cf-main",  "enabled": true,  "priority": 0, "workerUrl": "https://my.workers.dev", "apiToken": "${CF_TOKEN}" },
+    { "type": "vercel",     "id": "v-main",   "enabled": true,  "priority": 1, "projectUrl": "https://my.vercel.app", "token": "${VERCEL_TOKEN}" },
+    { "type": "netlify",    "id": "net-main", "enabled": false, "priority": 2, "siteUrl": "https://my.netlify.app",   "token": "${NETLIFY_TOKEN}" }
+  ],
+  "data": {
+    "type": "pocketbase",
+    "url": "https://my-pb.fly.dev",
+    "email": "${PB_EMAIL}",
+    "password": "${PB_PASSWORD}"
+  },
+  "auth": {
+    "type": "jwt",
+    "secret": "${JWT_SECRET}",
+    "expiresIn": "7d"
+  },
+  "router": {
+    "maxRetries": 3,
+    "rateLimitCooldownMs": 60000
+  }
+}
+```
+
+**`mode` values:**
+- `"rotate"` — use first healthy compute adapter; auto-promote on rate-limit (default)
+- `"single"` — use only the first `enabled: true` adapter; no rotation
+- `"data-only"` — skip compute layer; route all calls directly to data adapter
+
+**`enabled: false`** removes a provider from the pool entirely. It won't be tried even as a fallback.
 
 ---
 
 ## Phase 0 — Contracts (no logic, no I/O)
 
 **File:** `contracts.js`
-
-All types as JSDoc `@typedef`. Nothing exported except types.
+**Exit criteria:** file parses with zero errors. No tests.
 
 ```js
 /**
  * @typedef {'healthy' | 'rate_limited' | 'down'} ProviderState
+ * @typedef {'rotate' | 'single' | 'data-only'} RouterMode
  *
  * @typedef {Object} BackendRequest
- * @property {string} path         — e.g. "/api/users"
+ * @property {string} path
  * @property {'GET'|'POST'|'PUT'|'PATCH'|'DELETE'} method
  * @property {Record<string,string>} [headers]
  * @property {unknown} [body]
@@ -44,44 +129,69 @@ All types as JSDoc `@typedef`. Nothing exported except types.
  * @property {number} status
  * @property {unknown} data
  * @property {string} [error]
- * @property {ProviderState} [providerSignal]  — adapter sets this on limit-hit
+ * @property {ProviderState} [providerSignal]
  *
- * @typedef {Object} ProviderAdapter
+ * @typedef {Object} ComputeAdapter
  * @property {string} id
  * @property {string} name
- * @property {number} priority          — lower = preferred
+ * @property {number} priority
+ * @property {boolean} enabled
  * @property {(req: BackendRequest) => Promise<BackendResponse>} invoke
  * @property {() => Promise<boolean>} healthCheck
  *
+ * @typedef {Object} DataAdapter
+ * @property {string} id
+ * @property {string} name
+ * @property {(req: BackendRequest) => Promise<BackendResponse>} invoke
+ * @property {() => Promise<boolean>} healthCheck
+ *
+ * @typedef {Object} AuthCredentials
+ * @property {string} [email]
+ * @property {string} [password]
+ * @property {string} [token]
+ *
+ * @typedef {Object} AuthUser
+ * @property {string} id
+ * @property {string} email
+ * @property {Record<string,unknown>} [meta]
+ *
+ * @typedef {Object} AuthResult
+ * @property {string} token
+ * @property {AuthUser} user
+ *
+ * @typedef {Object} AuthAdapter
+ * @property {string} id
+ * @property {(creds: AuthCredentials) => Promise<AuthResult>} login
+ * @property {(token: string) => Promise<AuthUser|null>} verify
+ * @property {(token: string) => Promise<void>} logout
+ * @property {(token: string) => Promise<AuthResult>} refresh
+ *
  * @typedef {Object} RegistryEntry
- * @property {ProviderAdapter} adapter
+ * @property {ComputeAdapter} adapter
  * @property {ProviderState} state
  * @property {number} failCount
  *
  * @typedef {Object} RouterConfig
- * @property {number} [maxRetries]         — default 2
- * @property {number} [rateLimitCooldownMs]— ms before retrying a rate-limited provider
- * @property {boolean} [autoRotate]        — default true
+ * @property {RouterMode} [mode]
+ * @property {number} [maxRetries]
+ * @property {number} [rateLimitCooldownMs]
  */
 ```
 
-**Exit criteria:** file parses with zero errors. No tests needed (no logic).
-
 ---
 
-## Phase 1 — Core Router + Registry + Rotator (pure logic, Vitest)
+## Phase 1 — Core Router + Registry + Rotator (pure logic)
 
 **Files:** `src/registry.js`, `src/router.js`, `src/rotator.js`
-**Test file:** `tests/phase1/router.test.js`
 **Fake adapter:** `adapters/fake.js`
-**Exit criteria:** 24 passing tests
+**Test file:** `tests/phase1/router.test.js`
+**Exit criteria:** 28 passing tests
 
 ### `adapters/fake.js`
 ```js
-// Null adapter — configurable response and state signal for tests
-export function makeFakeAdapter({ id = 'fake', priority = 0, response = {}, failWith = null } = {}) {
+export function makeFakeComputeAdapter({ id = 'fake', priority = 0, enabled = true, response = {}, failWith = null } = {}) {
   return {
-    id, name: `Fake(${id})`, priority,
+    id, name: `Fake(${id})`, priority, enabled,
     async invoke() {
       if (failWith) return { status: 429, data: null, providerSignal: failWith }
       return { status: 200, data: {}, ...response }
@@ -92,29 +202,29 @@ export function makeFakeAdapter({ id = 'fake', priority = 0, response = {}, fail
 ```
 
 ### `src/registry.js`
-- `createRegistry()` → `{ add(adapter), remove(id), get(id), list(), setState(id, state), getState(id) }`
-- `list()` returns entries sorted by priority ascending
+- `createRegistry()` → `{ add, remove, get, list, setState, getState }`
+- `list()` returns only `enabled: true` adapters, sorted by priority ascending
 
 ### `src/router.js`
-- `createRouter(registry, config)` → `{ call(request) }`
-- `call` picks first healthy adapter → calls `invoke` → on `providerSignal: 'rate_limited'` marks it, tries next
-- Returns `BackendResponse` (from whatever adapter succeeds)
+- `createRouter(registry, dataAdapter, config)` → `{ call(request) }`
+- `mode: 'rotate'` — picks first healthy compute adapter; rotates on `providerSignal`
+- `mode: 'single'` — always uses first enabled adapter; throws if it fails (no rotation)
+- `mode: 'data-only'` — skips registry; calls `dataAdapter.invoke(request)` directly
 
 ### `src/rotator.js`
-- `createRotator(registry)` → `{ markLimited(id), markDown(id), markHealthy(id), nextHealthy() }`
-- Rotator is stateless beyond what registry stores — just the promotion logic
+- `createRotator(registry)` → `{ markLimited, markDown, markHealthy, nextHealthy }`
 
-### Test cases (24)
+### Test cases (28)
 ```
 Registry (8):
   add → list contains entry
-  add duplicate id → throws
+  add disabled adapter → list excludes it
   remove → list no longer contains
-  remove unknown → throws
-  setState healthy → getState returns healthy
   setState rate_limited → getState returns rate_limited
   list sorted by priority
+  list only returns enabled adapters
   get unknown id → null
+  add duplicate id → throws
 
 Rotator (6):
   markLimited → state is rate_limited
@@ -124,241 +234,217 @@ Rotator (6):
   nextHealthy skips down
   nextHealthy returns null when all unavailable
 
-Router (10):
-  calls adapter with priority 0 first
-  returns response from adapter
-  on rate_limited signal → rotates to next adapter
-  on down signal → rotates to next adapter
-  all adapters rate_limited → throws ProviderExhaustedError
+Router — rotate mode (8):
+  calls priority-0 adapter first
+  on rate_limited signal → rotates to next
+  on down signal → rotates to next
+  all adapters limited → throws ProviderExhaustedError
   maxRetries respected
-  request passed through to adapter unchanged
-  response returned as-is from adapter
+  request passed through unchanged
   marks adapter rate_limited after signal
-  healthy adapter after rotation is used
+
+Router — single mode (3):
+  uses first enabled adapter only
+  does not rotate on rate_limited
+  throws on failure (no fallback)
+
+Router — data-only mode (3):
+  bypasses compute registry
+  calls dataAdapter.invoke directly
+  returns dataAdapter response
 ```
 
 ---
 
-## Phase 2 — PocketBase Adapter
+## Phase 2 — Minimalist JWT Auth
 
-**File:** `adapters/pocketbase.js`
-**Test file:** `tests/phase2/pocketbase.test.js`
-**Exit criteria:** 14 passing tests (unit with fetch mock) + manual smoke test against local PocketBase
+**File:** `auth/jwt-adapter.js`
+**Test file:** `tests/phase2/auth.test.js`
+**Exit criteria:** 16 passing tests
 
-### Interface
 ```js
-export function createPocketbaseAdapter({ url, email, password, priority = 0 })
-// Returns a ProviderAdapter
+export function createJwtAuthAdapter({ secret, expiresIn = '7d' })
+// Returns AuthAdapter
+```
+
+### Internals (no external JWT library — use Web Crypto API or `jose`)
+- `login({ email, password })` → validates against data adapter's `/api/auth` path → signs JWT → returns `{ token, user }`
+- `verify(token)` → validates signature + expiry → returns `AuthUser` or `null`
+- `logout(token)` → no-op for stateless JWT (returns void)
+- `refresh(token)` → verifies old token → issues new one with fresh expiry
+
+### How it attaches to requests
+The router checks `request.auth` (a token string). If present, the compute adapter injects `Authorization: Bearer <token>` into the upstream call. No auth logic in the router itself — auth is a decorator.
+
+### PocketbaseAuthAdapter (`auth/pocketbase-auth-adapter.js`)
+- Thin wrapper around PocketBase's `/api/admins/auth-with-password` and `/api/collections/users/auth-with-password`
+- Delegates `verify` to PocketBase's `/api/collections/users/auth-refresh`
+- Drop-in replacement for JwtAuthAdapter
+
+### Test cases (16)
+```
+JWT adapter (10):
+  login with valid creds → returns token + user
+  login with bad creds → throws AuthError
+  verify valid token → returns user
+  verify expired token → returns null
+  verify tampered token → returns null
+  verify missing token → returns null
+  logout → returns void (no throw)
+  refresh valid token → returns new token
+  refresh expired token → throws
+  token contains user id and email
+
+PocketbaseAuthAdapter (6):
+  login delegates to PocketBase auth endpoint
+  verify delegates to auth-refresh endpoint
+  verify on 401 → returns null
+  logout is no-op
+  refresh delegates correctly
+  network error → throws AuthError
+```
+
+---
+
+## Phase 3 — PocketBase Data Adapter
+
+**File:** `adapters/data/pocketbase.js`
+**Test file:** `tests/phase3/pocketbase.test.js`
+**Exit criteria:** 14 passing tests
+
+```js
+export function createPocketbaseDataAdapter({ url, email, password })
+// Returns DataAdapter
 ```
 
 ### Capabilities
-- Auth (email/password → JWT stored in memory)
-- CRUD: GET, POST, PATCH, DELETE on any collection path
+- CRUD on any collection (`/api/collections/{name}/records`)
 - Translates HTTP 429 → `providerSignal: 'rate_limited'`
 - Translates network error → `providerSignal: 'down'`
 - `healthCheck()` pings `/api/health`
+- Auto-reauth on 401
 
-### Request → PocketBase mapping
+### Request path mapping
 ```
-GET  /api/{collection}          → list records
-GET  /api/{collection}/{id}     → single record
-POST /api/{collection}          → create
-PATCH /api/{collection}/{id}    → update
-DELETE /api/{collection}/{id}   → delete
+GET  /api/{collection}       → list records  (supports ?filter=, ?sort=, ?page=)
+GET  /api/{collection}/{id}  → single record
+POST /api/{collection}       → create
+PATCH /api/{collection}/{id} → update
+DELETE /api/{collection}/{id}→ delete
 ```
 
 ### Test cases (14)
 ```
-creates adapter with correct id
-healthCheck returns true on 200
-healthCheck returns false on network error
-GET list maps to correct PocketBase URL
-GET single maps correctly
-POST maps correctly with body
-PATCH maps correctly
-DELETE maps correctly
-auth token attached to requests after login
-401 triggers re-auth once
-429 returns providerSignal: rate_limited
-500 returns providerSignal: down
-network timeout returns providerSignal: down
-response data passed through correctly
-```
-
----
-
-## Phase 3 — Vercel Adapter
-
-**File:** `adapters/vercel.js`
-**Test file:** `tests/phase3/vercel.test.js`
-**Exit criteria:** 10 passing tests
-
-### Interface
-```js
-export function createVercelAdapter({ projectUrl, token, priority = 1 })
-```
-
-### Capabilities
-- Invokes Vercel serverless functions via `fetch(projectUrl + path)`
-- Bearer token auth via `Authorization` header
-- `X-RateLimit-Remaining: 0` header → `providerSignal: 'rate_limited'`
-- Respects `Retry-After` header (stores cooldown)
-- `healthCheck()` fetches `/api/health` or `/api/ping`
-
-### Test cases (10)
-```
-sends request to correct URL
-attaches Authorization header
-GET passes query params
-POST passes body as JSON
-rate limit header detection → providerSignal
-healthCheck 200 → true
-healthCheck non-200 → false
-network error → providerSignal: down
-response status and data returned
-path prefixed with projectUrl
-```
-
----
-
-## Phase 4 — Cloudflare Workers Adapter
-
-**File:** `adapters/cloudflare.js`
-**Test file:** `tests/phase4/cloudflare.test.js`
-**Exit criteria:** 12 passing tests
-
-### Interface
-```js
-export function createCloudflareAdapter({ workerUrl, apiToken, accountId, priority = 2 })
-```
-
-### Capabilities
-- Invokes deployed Workers via `fetch(workerUrl + path)`
-- `CF-Ray` header present confirms Cloudflare routing
-- `429` response → `providerSignal: 'rate_limited'`
-- KV access path support: `GET /kv/{namespace}/{key}`, `PUT /kv/{namespace}/{key}`
-- `healthCheck()` via lightweight ping route
-
-### Test cases (12)
-```
-sends to correct worker URL
-attaches auth header
-GET maps correctly
-POST maps with body
-KV GET maps to correct path
-KV PUT maps correctly
-429 → providerSignal: rate_limited
-non-CF response still works (passthrough)
 healthCheck true on 200
 healthCheck false on error
+GET list maps correctly
+GET single maps correctly
+POST with body
+PATCH with body
+DELETE maps correctly
+auth token attached after login
+401 triggers re-auth once
+429 → providerSignal: rate_limited
+500 → providerSignal: down
 network error → providerSignal: down
-CF-Ray header logged (does not affect routing)
+response data passed through
+query params forwarded on GET
 ```
 
 ---
 
-## Phase 5 — Additional Adapters
+## Phase 4 — Cloudflare Workers Compute Adapter
 
-**Files:** `adapters/netlify.js`, `adapters/railway.js`, `adapters/render.js`, `adapters/supabase.js`
+**File:** `adapters/compute/cloudflare.js`
+**Test file:** `tests/phase4/cloudflare.test.js`
+**Exit criteria:** 10 passing tests
 
-Each follows the same pattern as Phase 3 (URL + token). Differences:
-- **Netlify:** function invocation via `/.netlify/functions/{name}`; rate limit via `X-RateLimit-*` headers
-- **Railway:** REST API proxy; detect 503 as `down` (cold start)
-- **Render:** same as Railway; 503 cold-start handling
-- **Supabase:** REST via `https://{project}.supabase.co/rest/v1/{table}`; uses `apikey` header; PostgREST query params supported
+```js
+export function createCloudflareAdapter({ workerUrl, apiToken, priority = 0, enabled = true })
+```
 
-**Exit criteria:** 8 tests per adapter (32 total)
+- Proxies requests to deployed Worker URL
+- `429` → `providerSignal: 'rate_limited'`
+- Network error → `providerSignal: 'down'`
+- `healthCheck()` pings `${workerUrl}/health`
 
 ---
 
-## Phase 6 — Config-Driven Setup
+## Phase 5 — Vercel + Netlify Compute Adapters
 
-**File:** `src/config-loader.js`, `backendkit.config.json` (template)
-**Test file:** `tests/phase6/config.test.js`
-**Exit criteria:** 14 passing tests
+**Files:** `adapters/compute/vercel.js`, `adapters/compute/netlify.js`
+**Exit criteria:** 8 tests each (16 total)
 
-### Config format
-```json
-{
-  "providers": [
-    {
-      "type": "pocketbase",
-      "id": "pb-main",
-      "priority": 0,
-      "url": "https://my-pb.fly.dev",
-      "email": "${PB_EMAIL}",
-      "password": "${PB_PASSWORD}"
-    },
-    {
-      "type": "vercel",
-      "id": "vercel-main",
-      "priority": 1,
-      "projectUrl": "https://my-app.vercel.app",
-      "token": "${VERCEL_TOKEN}"
-    },
-    {
-      "type": "cloudflare",
-      "id": "cf-worker",
-      "priority": 2,
-      "workerUrl": "https://my-worker.workers.dev",
-      "apiToken": "${CF_TOKEN}"
-    }
-  ],
-  "router": {
-    "maxRetries": 3,
-    "rateLimitCooldownMs": 60000,
-    "autoRotate": true
-  }
-}
+Both follow the same shape as CloudflareAdapter. Differences:
+- **Vercel:** Bearer token auth; detect `X-RateLimit-Remaining: 0` header
+- **Netlify:** `/.netlify/functions/{name}` path prefix; `x-ratelimit-remaining` header
+
+---
+
+## Phase 6 — Supabase Data Adapter
+
+**File:** `adapters/data/supabase.js`
+**Exit criteria:** 10 passing tests
+
+Drop-in replacement for PocketbaseDataAdapter. Targets PostgREST API.
+Path mapping: `/api/{table}` → `https://{project}.supabase.co/rest/v1/{table}`
+Auth: `apikey` + `Authorization: Bearer` headers.
+
+---
+
+## Phase 7 — Config Loader
+
+**File:** `src/config-loader.js`
+**Test file:** `tests/phase7/config.test.js`
+**Exit criteria:** 18 passing tests
+
+```js
+export async function loadConfig(pathOrObject)
+// Returns { router, dataAdapter, authAdapter }
 ```
 
-### `src/config-loader.js`
-- `loadConfig(pathOrObject)` → returns a fully wired `{ router, registry }` pair
-- Resolves `${ENV_VAR}` placeholders from `process.env`
-- Validates required fields per adapter type
-- Unknown `type` → throws with list of valid types
+- Resolves `${ENV_VAR}` placeholders
+- Validates required fields per type
+- Respects `enabled: false` (skips adapter instantiation entirely)
+- `mode: 'single'` — wires only the first enabled compute adapter
+- `mode: 'data-only'` — skips compute adapters entirely
+- Unknown type → throws with list of valid types
 
-### Test cases (14)
+### Test cases (18)
 ```
 parses valid config
-resolves env var placeholders
+resolves env vars
 throws on missing required field
-throws on unknown provider type
-priority order preserved in registry
-router config applied
-multiple providers wired correctly
-empty providers array → valid (zero adapters)
-bad JSON path → throws with message
+throws on unknown compute type
+throws on unknown data type
+throws on unknown auth type
+enabled: false → adapter not in registry
+mode: single → one compute adapter wired
+mode: data-only → no compute adapters wired
+mode: rotate → all enabled adapters wired
+priority order preserved
+router config (maxRetries etc) applied
+auth adapter instantiated correctly
+data adapter instantiated correctly
+empty compute array + data-only mode → valid
+missing auth block → no auth adapter (null)
+config object accepted directly (not just path)
 env var missing → throws with var name
-config object (not path) accepted directly
-returns working router (integration smoke)
-adapters instantiated with correct args
-router.maxRetries from config
 ```
 
 ---
 
-## Phase 7 — CLI + Status Dashboard
+## Phase 8 — CLI
 
 **File:** `cli/index.js`
-**Exit criteria:** manual test + 6 unit tests
+**Exit criteria:** manual smoke test
 
-### Commands
 ```bash
-backendkit status              # show all providers + health + state
-backendkit call GET /api/users # invoke through the router, print result
-backendkit check <provider-id> # run healthCheck on one provider
-backendkit rotate              # manually promote to next healthy provider
-backendkit config validate     # validate backendkit.config.json
-```
-
-### Status output (example)
-```
-Provider         Priority  State          Health
-──────────────── ────────  ─────────────  ──────
-pb-main          0         healthy        ✓
-vercel-main      1         rate_limited   ✗  (cooldown: 42s)
-cf-worker        2         healthy        ✓
+backendkit status               # table: all providers, state, health
+backendkit call GET /api/users  # invoke through router, print JSON
+backendkit check <id>           # run healthCheck on one provider
+backendkit rotate               # manually promote to next healthy compute adapter
+backendkit config validate      # validate backendkit.config.json
 ```
 
 ---
@@ -368,30 +454,33 @@ cf-worker        2         healthy        ✓
 ```js
 import { loadConfig } from 'backendkit/src/config-loader.js'
 
-const { router } = await loadConfig('./backendkit.config.json')
+const { router, authAdapter } = await loadConfig('./backendkit.config.json')
 
+// Login
+const { token } = await authAdapter.login({ email: 'x@x.com', password: '...' })
+
+// Authenticated call — router picks the best compute adapter automatically
 const result = await router.call({
   method: 'GET',
-  path: '/api/users',
-  params: { page: '1' }
+  path: '/api/posts',
+  auth: token
 })
-
-console.log(result.data)
 ```
 
-Swap a provider: edit `backendkit.config.json`. Zero app code changes.
+Swap providers: edit `backendkit.config.json`. Enable/disable: flip `"enabled"`. Single vs rotate: change `"mode"`. Zero app code changes.
 
 ---
 
 ## Session Entry Points
 
-| Phase | What to build | Start file | First test |
-|-------|--------------|------------|------------|
-| 0 | Types | `contracts.js` | none |
-| 1 | Router logic | `src/router.js` | `tests/phase1/router.test.js` |
-| 2 | PocketBase | `adapters/pocketbase.js` | `tests/phase2/pocketbase.test.js` |
-| 3 | Vercel | `adapters/vercel.js` | `tests/phase3/vercel.test.js` |
-| 4 | Cloudflare | `adapters/cloudflare.js` | `tests/phase4/cloudflare.test.js` |
-| 5 | Other adapters | `adapters/*.js` | `tests/phase5/` |
-| 6 | Config loader | `src/config-loader.js` | `tests/phase6/config.test.js` |
-| 7 | CLI | `cli/index.js` | manual |
+| Phase | Deliverable | Tests |
+|-------|------------|-------|
+| 0 | `contracts.js` | 0 |
+| 1 | registry + router + rotator | 28 |
+| 2 | JWT auth + PocketBase auth adapter | 16 |
+| 3 | PocketBase data adapter | 14 |
+| 4 | Cloudflare compute adapter | 10 |
+| 5 | Vercel + Netlify compute adapters | 16 |
+| 6 | Supabase data adapter | 10 |
+| 7 | Config loader | 18 |
+| 8 | CLI | manual |
