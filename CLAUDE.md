@@ -1,6 +1,6 @@
 # BackendKit — Project Instructions
 
-Read `memory.md` for current phase status. Read `PLAN.md` for full phase specs.
+Read `memory.md` for current phase status and next entry point. Read `plans/phase<N>.md` for the current phase spec only — never read PLAN.md (it's a summary index only).
 
 ---
 
@@ -28,7 +28,7 @@ instanceId sent as `X-Bk-Instance` header (generated once by the PWA, stored in 
 - Implement only against the interfaces defined in that contracts file
 - Every adapter type has a `fake.js` — null implementation with configurable behaviour
 - Each phase has an exact test count as exit criteria — **all tests must pass before moving to the next phase**
-- Phases are self-contained — this CLAUDE.md + `memory.md` + the phase section in PLAN.md is everything needed to start a phase cold
+- Phases are self-contained — this CLAUDE.md + `memory.md` + `plans/phase<N>.md` is everything needed to start a phase cold (never read the full PLAN.md)
 - **Never start a new phase until `npm test` shows all previous phase tests passing**
 
 ---
