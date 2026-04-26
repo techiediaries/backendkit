@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises'
 import { createRegistry } from './registry.js'
 import { createRouter } from './router.js'
 import { createSchemaRegistry } from './schema-registry.js'
@@ -68,6 +67,7 @@ export async function loadConfig(pathOrObject) {
   let raw
   if (typeof pathOrObject === 'string') {
     try {
+      const { readFile } = await import('node:fs/promises')
       const text = await readFile(pathOrObject, 'utf8')
       raw = JSON.parse(text)
     } catch (err) {

@@ -1,0 +1,8 @@
+[project]
+# Fill in your project ID from the Supabase dashboard URL
+# e.g. https://supabase.com/dashboard/project/<project-id>
+id = "your-project-id"
+
+[functions.bookmarks]
+# Points to the import map so Deno resolves 'jose' → npm:jose
+import_map = "./supabase/functions/import_map.json"
