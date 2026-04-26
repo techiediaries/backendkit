@@ -270,118 +270,68 @@ The other four functions (`getBookmark`, `createBookmark`, `updateBookmark`, `de
 
 ---
 
-## Part 5 — Build the server
+## Part 5 — Define the routes (once, for all runtimes)
 
-Create a new file `demo/server.js`:
+BackendKit provides `createHandler()` — a function that takes your route definitions and returns a standard Web API `fetch(Request) → Response` function. That one function runs unchanged on Node.js, Supabase Edge Functions, Cloudflare Workers, and Deno. You never write request-parsing boilerplate twice.
+
+Create `demo/app.js`:
 
 ```js
-import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import {
-  listBookmarks,
-  getBookmark,
-  createBookmark,
-  updateBookmark,
-  deleteBookmark
-} from './bookmarks.js'
+import { createHandler } from '../src/handler.js'
+import { listBookmarks, getBookmark, createBookmark, updateBookmark, deleteBookmark } from './bookmarks.js'
 
-const PORT = 3001
+export default createHandler([
+  // GET /bookmarks?page=1&limit=20
+  ['GET', /^\/bookmarks$/, async ({ instanceId, query }) => {
+    const page  = parseInt(query.get('page')  ?? '1')
+    const limit = parseInt(query.get('limit') ?? '20')
+    return listBookmarks({ instanceId, page, limit })
+  }],
 
-// Read the full request body as a string, then parse it as JSON.
-async function readBody(req) {
-  return new Promise((resolve) => {
-    let body = ''
-    req.on('data', chunk => { body += chunk })
-    req.on('end', () => {
-      try { resolve(JSON.parse(body)) }
-      catch { resolve({}) }
-    })
-  })
-}
+  // POST /bookmarks  { url, title, description?, tags? }
+  ['POST', /^\/bookmarks$/, async ({ instanceId, body }) => {
+    if (!body.url || !body.title) return { status: 400, error: 'url and title are required' }
+    return createBookmark({ instanceId, ...body })
+  }],
 
-// Send a JSON response.
-function send(res, status, data) {
-  res.writeHead(status, {
-    'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',        // allow browser requests from any origin
-    'Access-Control-Allow-Headers': 'Content-Type, X-Bk-Instance',
-    'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS'
-  })
-  res.end(JSON.stringify(data))
-}
+  // GET /bookmarks/:id
+  ['GET', /^\/bookmarks\/(?<id>[^/]+)$/, async ({ instanceId, params }) => {
+    return getBookmark({ instanceId, id: params.id })
+  }],
 
-// The instance ID identifies which user's bookmarks to show.
-// We read it from the X-Bk-Instance request header.
-// If no header is sent, we generate a new random ID (the browser should save it).
-function getInstanceId(req) {
-  return req.headers['x-bk-instance'] ?? randomUUID()
-}
+  // PATCH /bookmarks/:id
+  ['PATCH', /^\/bookmarks\/(?<id>[^/]+)$/, async ({ instanceId, params, body }) => {
+    return updateBookmark({ instanceId, id: params.id, ...body })
+  }],
 
-const server = createServer(async (req, res) => {
-  // Handle CORS preflight requests sent by browsers before POST/PATCH
-  if (req.method === 'OPTIONS') return send(res, 204, {})
-
-  const url = new URL(req.url, `http://localhost:${PORT}`)
-  const instanceId = getInstanceId(req)
-
-  try {
-    // GET /api/bookmarks?page=1&limit=20
-    if (req.method === 'GET' && url.pathname === '/api/bookmarks') {
-      const page  = parseInt(url.searchParams.get('page')  ?? '1')
-      const limit = parseInt(url.searchParams.get('limit') ?? '20')
-      const result = await listBookmarks({ instanceId, page, limit })
-      return send(res, 200, result)
-    }
-
-    // POST /api/bookmarks
-    if (req.method === 'POST' && url.pathname === '/api/bookmarks') {
-      const body = await readBody(req)
-      if (!body.url || !body.title) {
-        return send(res, 400, { error: 'url and title are required' })
-      }
-      const result = await createBookmark({ instanceId, ...body })
-      return send(res, result.status, result)
-    }
-
-    // GET /api/bookmarks/:id
-    const getMatch = url.pathname.match(/^\/api\/bookmarks\/([^/]+)$/)
-    if (req.method === 'GET' && getMatch) {
-      const result = await getBookmark({ instanceId, id: getMatch[1] })
-      return send(res, result.status, result)
-    }
-
-    // PATCH /api/bookmarks/:id
-    const patchMatch = url.pathname.match(/^\/api\/bookmarks\/([^/]+)$/)
-    if (req.method === 'PATCH' && patchMatch) {
-      const body = await readBody(req)
-      const result = await updateBookmark({ instanceId, id: patchMatch[1], ...body })
-      return send(res, result.status, result)
-    }
-
-    // DELETE /api/bookmarks/:id
-    const deleteMatch = url.pathname.match(/^\/api\/bookmarks\/([^/]+)$/)
-    if (req.method === 'DELETE' && deleteMatch) {
-      const result = await deleteBookmark({ instanceId, id: deleteMatch[1] })
-      return send(res, result.status, result)
-    }
-
-    // Anything else is a 404
-    send(res, 404, { error: 'Not found' })
-
-  } catch (err) {
-    console.error(err)
-    send(res, 500, { error: 'Internal server error' })
-  }
-})
-
-server.listen(PORT, () => {
-  console.log(`Bookmarks server running at http://localhost:${PORT}`)
-  console.log(`API: http://localhost:${PORT}/api/bookmarks`)
-})
+  // DELETE /bookmarks/:id
+  ['DELETE', /^\/bookmarks\/(?<id>[^/]+)$/, async ({ instanceId, params }) => {
+    return deleteBookmark({ instanceId, id: params.id })
+  }],
+])
 ```
 
+Each entry in the array is `[method, urlPattern, handlerFn]`. The handler receives:
+- `instanceId` — read from `X-Bk-Instance` header (or auto-generated if absent)
+- `params` — named capture groups from the regex (e.g. `(?<id>[^/]+)` → `params.id`)
+- `query` — `URLSearchParams` for `?page=1&limit=20`
+- `body` — parsed JSON body for POST and PATCH requests
+
+`createHandler` automatically handles CORS headers, OPTIONS preflight requests, JSON serialisation, and 500 errors. You only write the business logic.
+
 **What is `instanceId`?**
-This app has no login system. Instead, each browser gets a random UUID when it first visits. That UUID is stored in `localStorage` and sent with every request as the `X-Bk-Instance` header. Bookmarks are filtered by this ID, so each browser only sees its own bookmarks. It is not secure (anyone who knows your UUID can see your bookmarks), but it works perfectly for a personal read-later tool and requires zero auth infrastructure.
+Each browser gets a random UUID when it first visits. That UUID is stored in `localStorage` and sent with every request as the `X-Bk-Instance` header. Bookmarks are filtered by this ID so each browser sees only its own. Not a login system — but enough for a personal tool with zero auth infrastructure.
+
+Now create `demo/server.js` to run `app.js` on Node.js:
+
+```js
+import { serve } from '../src/node-server.js'
+import handler from './app.js'
+
+serve(handler, { port: process.env.PORT ?? 3001 })
+```
+
+`serve()` bridges Node's `http` module to the Web API `Request`/`Response` that `app.js` uses. That is the entire file.
 
 **Start the server** in a new terminal:
 
@@ -393,8 +343,7 @@ node demo/server.js
 You should see:
 
 ```
-Bookmarks server running at http://localhost:3001
-API: http://localhost:3001/api/bookmarks
+BackendKit server  →  http://localhost:3001
 ```
 
 **Test it manually** with curl:
@@ -947,39 +896,30 @@ Open `demo/index.html` in your browser (or deploy it to Supabase Storage / any s
 
 ---
 
-## Part 11 — What the Edge Function file does differently
+## Part 11 — The Edge Function is one line
 
-Open `supabase/functions/bookmarks/index.js`. It looks almost identical to `server.js` with two differences:
-
-**1. `Deno.serve()` instead of `createServer()`**
+Open `supabase/functions/bookmarks/index.js`:
 
 ```js
-// Node.js (server.js)
-import { createServer } from 'node:http'
-const server = createServer(async (req, res) => { ... })
-server.listen(3001)
+import handler from '../../demo/app.js'
 
-// Deno Edge Function
-Deno.serve(async (req) => {
-  return new Response(JSON.stringify(data), { status: 200, headers: {...} })
-})
+Deno.serve(handler)
 ```
 
-Supabase Edge Functions use Deno's built-in HTTP server. Instead of writing to a `res` object, you return a `Response`. The `Request` object (`req`) is the standard Web API `Request` — the same one used in Service Workers and Cloudflare Workers.
+That is the entire file. `handler` is the function `createHandler()` returned — a standard `fetch(Request) → Response` function. `Deno.serve()` calls it for every incoming request. No route parsing, no CORS setup, no error handling — BackendKit already did all of that when `createHandler()` ran.
 
-**2. No `/api` prefix in the routes**
+This is why `createHandler()` returns a Web API function instead of a Node.js-specific one. `Deno.serve()`, Cloudflare Workers, and Node.js `serve()` all speak the same interface:
 
-```js
-// server.js — routes include /api/
-url.pathname === '/api/bookmarks'
-
-// Edge Function — no /api prefix
-url.pathname === '/bookmarks'
+```
+                  demo/app.js  (createHandler — your routes, once)
+                      ↓
+      ┌───────────────┼────────────────────┐
+      ↓               ↓                    ↓
+serve(handler)   Deno.serve(handler)   export default { fetch: handler }
+(Node.js)        (Supabase Edge)        (Cloudflare Workers)
 ```
 
-The Edge Function is already deployed at `/functions/v1/bookmarks`, so Supabase strips the prefix. The routes inside the function are relative to that base path.
-
-**Everything else is identical.** The same `demo/bookmarks.js` is imported. The same BackendKit `dataRouter.query()` calls happen. Supabase automatically injects `SUPABASE_URL` and `SUPABASE_ANON_KEY`, so `buildConfig()` sees them and configures the Supabase data adapter. No code changes.
+Supabase automatically injects `SUPABASE_URL` and `SUPABASE_ANON_KEY` into the Edge Function environment. `buildConfig()` in `backendkit.config.js` sees them and wires the Supabase data adapter. No code changes needed from local dev to production.
 
 ---
 
@@ -989,21 +929,22 @@ The Edge Function is already deployed at `/functions/v1/bookmarks`, so Supabase 
 |---------|-------------------|
 | `dataRouter.query()` | `bookmarks.js` — the only database call you write |
 | `action: 'list'` with pagination | `listBookmarks()` — page + perPage + meta |
-| `filters` | filtering bookmarks by `instance_id` |
-| `mode: 'data-only'` | skip compute routing, use data layer directly |
+| `filters` | filtering by `instance_id` |
+| `mode: 'data-only'` | skip compute routing, call data layer directly |
 | `strategy: 'primary'` | one provider, no fallback |
 | `strategy: 'read-fallback'` | try first provider, fall back to second |
-| Dynamic config | `buildConfig()` switches providers via env vars |
-| Instance ID pattern | no-auth multi-user via UUID header |
+| `buildConfig()` | switches providers via env vars at runtime |
+| `createHandler(routes)` | define routes once, run on any runtime |
+| `serve(handler)` | Node.js adapter for `createHandler` output |
+| `Deno.serve(handler)` | Supabase/Deno adapter — one line |
+| Instance ID pattern | no-auth per-browser identity via UUID header |
 | `Content-Range` / pagination meta | `res.meta.total`, `res.meta.pages` |
-| Two entry points, one module | `server.js` (Node.js) and Edge Function (Deno) both import `bookmarks.js` |
-| `Deno.serve()` vs `createServer()` | different runtime APIs, same business logic |
 
 ---
 
 ## Next steps
 
-- **Add JWT auth** — swap the UUID instance ID for a real login. BackendKit has a built-in `createJwtAuthAdapter` that integrates with `dataRouter`. The Edge Function would call `authAdapter.verify(req.headers.get('authorization'))` before processing requests.
-- **Add Cloudflare Workers as a second compute provider** — deploy the same handler as a CF Worker. BackendKit's compute router rotates between Supabase Edge and Cloudflare automatically when one hits its free-tier limit.
-- **Export bookmarks** — add a `GET /bookmarks/export` route that calls `listBookmarks` with `limit: 1000` and returns a JSON file download.
-- **Host the frontend on Supabase Storage** — `supabase storage upload demo/index.html` puts it at a public URL so the whole app is on Supabase with no other hosting needed.
+- **Add JWT auth** — swap the UUID instance ID for a real login. BackendKit has a built-in `createJwtAuthAdapter`. In `app.js`, call `authAdapter.verify(request.headers.get('authorization'))` at the top of any protected route handler.
+- **Add Cloudflare Workers** — create `workers/bookmarks.js` with `export default { fetch: handler }`, import `app.js`, deploy with `wrangler publish`. BackendKit's compute router can rotate between Supabase Edge and CF automatically when one hits its free-tier limit.
+- **Export bookmarks** — add `['GET', /^\/bookmarks\/export$/, ...]` to `app.js` calling `listBookmarks` with `limit: 1000`.
+- **Host the frontend on Supabase Storage** — `supabase storage upload demo/index.html` puts it at a public URL with no extra hosting needed.
