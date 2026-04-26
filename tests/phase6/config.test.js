@@ -255,4 +255,20 @@ describe('Config loader', () => {
       await unlink(path).catch(() => {})
     }
   })
+
+  it('local compute type → wired as lowest-priority fallback', async () => {
+    const cfg = {
+      ...minConfig,
+      compute: {
+        mode: 'rotate',
+        providers: [
+          { type: 'cloudflare', id: 'cf',    enabled: true, priority: 0, options: { workerUrl: 'https://w.dev', apiToken: 'tok' } },
+          { type: 'local',      id: 'local', enabled: true, priority: 99, options: { url: 'http://localhost:3000' } }
+        ],
+        router: { maxRetries: 2 }
+      }
+    }
+    const { computeRouter } = await loadConfig(cfg)
+    expect(computeRouter).toBeTruthy()
+  })
 })

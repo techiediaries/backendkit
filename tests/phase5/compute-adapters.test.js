@@ -4,6 +4,7 @@ import { createVercelAdapter } from '../../adapters/compute/vercel.js'
 import { createNetlifyAdapter } from '../../adapters/compute/netlify.js'
 import { createSupabaseEdgeAdapter } from '../../adapters/compute/supabase-edge.js'
 import { createPocketbaseComputeAdapter } from '../../adapters/compute/pocketbase.js'
+import { createLocalAdapter } from '../../adapters/compute/local.js'
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
 
@@ -309,6 +310,59 @@ describe('PocketBase compute adapter', () => {
 
   it('healthCheck failure → returns false', async () => {
     mockFetch(() => { throw new Error('network') })
+    expect(await adapter.healthCheck()).toBe(false)
+  })
+})
+
+// ── Local ─────────────────────────────────────────────────────────────────────
+
+describe('Local adapter', () => {
+  const adapter = createLocalAdapter({ url: 'http://localhost:3000' })
+
+  it('invoke sends request to url + path directly (no prefix)', async () => {
+    mockFetch(() => ok())
+    await adapter.invoke(req)
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe('http://localhost:3000/api/test')
+  })
+
+  it('no Authorization header added', async () => {
+    mockFetch(() => ok())
+    await adapter.invoke(req)
+    const headers = vi.mocked(fetch).mock.calls[0][1].headers
+    expect(headers['Authorization']).toBeUndefined()
+  })
+
+  it('200 response returned correctly', async () => {
+    mockFetch(() => ok({ result: 'ok' }))
+    const res = await adapter.invoke(req)
+    expect(res.status).toBe(200)
+    expect(res.data).toEqual({ result: 'ok' })
+  })
+
+  it('429 → providerSignal: rate_limited', async () => {
+    mockFetch(() => fail(429))
+    expect((await adapter.invoke(req)).providerSignal).toBe('rate_limited')
+  })
+
+  it('network error → providerSignal: down', async () => {
+    mockFetch(() => { throw new Error('ECONNREFUSED') })
+    expect((await adapter.invoke(req)).providerSignal).toBe('down')
+  })
+
+  it('request body passed through', async () => {
+    mockFetch(() => ok())
+    await adapter.invoke(postReq)
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1].body)).toEqual({ url: 'x' })
+  })
+
+  it('healthCheck → GET /_health returns true', async () => {
+    mockFetch(() => ok())
+    expect(await adapter.healthCheck()).toBe(true)
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe('http://localhost:3000/_health')
+  })
+
+  it('healthCheck failure → returns false (server not running)', async () => {
+    mockFetch(() => { throw new Error('ECONNREFUSED') })
     expect(await adapter.healthCheck()).toBe(false)
   })
 })

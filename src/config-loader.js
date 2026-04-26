@@ -8,13 +8,14 @@ import { createVercelAdapter } from '../adapters/compute/vercel.js'
 import { createNetlifyAdapter } from '../adapters/compute/netlify.js'
 import { createSupabaseEdgeAdapter } from '../adapters/compute/supabase-edge.js'
 import { createPocketbaseComputeAdapter } from '../adapters/compute/pocketbase.js'
+import { createLocalAdapter } from '../adapters/compute/local.js'
 import { createTursoAdapter } from '../adapters/data/turso.js'
 import { createSupabaseDataAdapter } from '../adapters/data/supabase.js'
 import { createPocketbaseDataAdapter } from '../adapters/data/pocketbase.js'
 import { createNeonAdapter } from '../adapters/data/neon.js'
 import { createJwtAuthAdapter } from '../auth/jwt-adapter.js'
 
-const COMPUTE_TYPES = ['cloudflare', 'vercel', 'netlify', 'supabase-edge', 'pocketbase']
+const COMPUTE_TYPES = ['cloudflare', 'vercel', 'netlify', 'supabase-edge', 'pocketbase', 'local']
 const DATA_TYPES = ['turso', 'supabase', 'pocketbase', 'neon']
 const AUTH_TYPES = ['jwt']
 
@@ -43,6 +44,7 @@ function buildComputeAdapter(cfg) {
     case 'netlify':       return createNetlifyAdapter({ siteUrl: o.siteUrl, token: o.token, priority: cfg.priority, enabled: cfg.enabled })
     case 'supabase-edge': return createSupabaseEdgeAdapter({ projectUrl: o.projectUrl, anonKey: o.anonKey, priority: cfg.priority, enabled: cfg.enabled })
     case 'pocketbase':    return createPocketbaseComputeAdapter({ url: o.url, priority: cfg.priority, enabled: cfg.enabled })
+    case 'local':         return createLocalAdapter({ url: o.url, priority: cfg.priority, enabled: cfg.enabled })
     default: throw new Error(`Unknown compute type "${cfg.type}". Valid types: ${COMPUTE_TYPES.join(', ')}`)
   }
 }
