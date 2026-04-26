@@ -2,6 +2,9 @@
   "name": "backendkit",
   "version": "0.1.0",
   "type": "module",
+  "bin": {
+    "backendkit": "./cli/index.js"
+  },
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest"

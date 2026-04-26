@@ -21,11 +21,11 @@ Provider-agnostic backend kit with two independent routing layers:
 - [ ] Phase 0 — Contracts
 - [x] Phase 1 — ComputeRouter + Registry + Rotator (28/28 tests)
 - [x] Phase 2 — DataRouter + SchemaRegistry (24/24 tests)
-- [ ] Phase 3 — JWT Auth (12 tests)
-- [ ] Phase 4 — Data adapters: Turso, Supabase, PocketBase, Neon (44 tests)
-- [ ] Phase 5 — Compute adapters: CF, Vercel, Netlify, Supabase Edge, PocketBase (44 tests)
-- [ ] Phase 6 — Config loader (20 tests)
-- [ ] Phase 7 — CLI (manual)
+- [x] Phase 3 — JWT Auth (12/12 tests)
+- [x] Phase 4 — Data adapters: Turso, Supabase, PocketBase, Neon (44/44 tests)
+- [x] Phase 5 — Compute adapters: CF, Vercel, Netlify, Supabase Edge, PocketBase (44/44 tests)
+- [x] Phase 6 — Config loader (20/20 tests)
+- [x] Phase 7 — CLI (manual smoke tests ✓)
 
 ## File layout (target)
 ```
@@ -50,6 +50,11 @@ backendkit/
   backendkit.config.json
 ```
 
-## Next session entry point
-Phase 3: write `contracts/auth.js`, then `auth/jwt-adapter.js`. Target: 12 passing tests.
-Install `jose` (`npm install jose`) — zero-dep Web Crypto JWT, works on all edge runtimes.
+## Status: ALL PHASES COMPLETE
+
+Total: 172/172 tests passing across 6 test files. CLI working.
+
+## Next steps (post-build)
+- Write reference implementation: read-later bookmarking API (see PLAN.md for endpoint spec)
+- Wire up a real backendkit.config.json with actual provider credentials
+- Deploy to Cloudflare Workers + Turso as primary stack
