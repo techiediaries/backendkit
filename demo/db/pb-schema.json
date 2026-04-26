@@ -1,0 +1,44 @@
+{
+  "name": "bookmarks",
+  "type": "base",
+  "schema": [
+    {
+      "name": "instance_id",
+      "type": "text",
+      "required": true,
+      "options": { "min": 1, "max": 128 }
+    },
+    {
+      "name": "url",
+      "type": "url",
+      "required": true,
+      "options": { "exceptDomains": [] }
+    },
+    {
+      "name": "title",
+      "type": "text",
+      "required": true,
+      "options": { "min": 1, "max": 512 }
+    },
+    {
+      "name": "description",
+      "type": "text",
+      "required": false,
+      "options": { "max": 2048 }
+    },
+    {
+      "name": "tags",
+      "type": "json",
+      "required": false
+    }
+  ],
+  "indexes": [
+    "CREATE INDEX idx_bookmarks_instance ON bookmarks (instance_id)",
+    "CREATE INDEX idx_bookmarks_instance_created ON bookmarks (instance_id, created DESC)"
+  ],
+  "listRule": "",
+  "viewRule": "",
+  "createRule": "",
+  "updateRule": "",
+  "deleteRule": ""
+}

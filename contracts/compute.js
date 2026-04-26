@@ -10,11 +10,18 @@
  * @property {Record<string,string>} [params]
  * @property {string} [instanceId]
  *
+ * @typedef {Object} PaginationMeta
+ * @property {number} total
+ * @property {number} page
+ * @property {number} perPage
+ * @property {number} pages
+ *
  * @typedef {Object} BackendResponse
  * @property {number} status
  * @property {unknown} data
  * @property {string} [error]
  * @property {ProviderState} [providerSignal]
+ * @property {PaginationMeta} [meta]
  *
  * @typedef {Object} ComputeAdapter
  * @property {string} id

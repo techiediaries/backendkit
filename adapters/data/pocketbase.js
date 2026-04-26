@@ -40,11 +40,6 @@ export function createPocketbaseDataAdapter({ url, email, password }) {
     }
   }
 
-  function buildFilter(filters = {}) {
-    const parts = Object.entries(filters).map(([k, v]) => `${k}="${v}"`)
-    return parts.length ? `?filter=${encodeURIComponent(parts.join('&&'))}` : ''
-  }
-
   return {
     id: url,
     name: 'PocketBaseDataAdapter',
@@ -53,12 +48,21 @@ export function createPocketbaseDataAdapter({ url, email, password }) {
       const base = `/api/collections/${collection}/records`
 
       if (action === 'list') {
-        const filter = buildFilter(filters)
-        const order = sort ? `&sort=${sort}` : ''
-        const pagination = `${filter ? '&' : '?'}page=${page}&perPage=${perPage}`
-        const result = await request('GET', `${base}${filter}${order}${pagination}`)
+        const parts = []
+        if (filters) {
+          const filterStr = Object.entries(filters).map(([k, v]) => `${k}="${v}"`).join('&&')
+          if (filterStr) parts.push(`filter=${encodeURIComponent(filterStr)}`)
+        }
+        if (sort) parts.push(`sort=${sort}`)
+        parts.push(`page=${page}`)
+        parts.push(`perPage=${perPage}`)
+        const queryString = '?' + parts.join('&')
+        const result = await request('GET', `${base}${queryString}`)
         if (result.signal) return { status: result.status, data: null, providerSignal: result.signal }
-        return { status: 200, data: result.data?.items ?? result.data }
+        const items = result.data?.items ?? result.data
+        const total = result.data?.totalItems ?? (Array.isArray(items) ? items.length : 0)
+        const pages = result.data?.totalPages ?? (Math.ceil(total / perPage) || 1)
+        return { status: 200, data: items, meta: { total, page, perPage, pages } }
       }
       if (action === 'get') {
         const result = await request('GET', `${base}/${id}`)

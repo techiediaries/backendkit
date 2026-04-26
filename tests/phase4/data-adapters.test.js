@@ -10,12 +10,20 @@ function mockFetch(handler) {
   vi.stubGlobal('fetch', vi.fn(handler))
 }
 
-function ok(data, status = 200) {
-  return Promise.resolve({ ok: true, status, json: async () => data })
+function ok(data, status = 200, extraHeaders = {}) {
+  const headers = { get: (k) => extraHeaders[k.toLowerCase()] ?? null }
+  return Promise.resolve({ ok: true, status, headers, json: async () => data })
+}
+
+function okWithRange(data, total, page = 1, perPage = 20) {
+  const last = Math.min(page * perPage, total) - 1
+  const first = (page - 1) * perPage
+  return ok(data, 200, { 'content-range': `${first}-${last}/${total}` })
 }
 
 function fail(status) {
-  return Promise.resolve({ ok: false, status, json: async () => ({}) })
+  const headers = { get: () => null }
+  return Promise.resolve({ ok: false, status, headers, json: async () => ({}) })
 }
 
 afterEach(() => vi.unstubAllGlobals())
@@ -209,6 +217,28 @@ describe('Supabase data adapter', () => {
     expect(url).toContain('/rest/v1/')
   })
 
+  it('list → meta.total from Content-Range header', async () => {
+    mockFetch(() => okWithRange([record, record], 42))
+    const res = await adapter.query({ collection: 'posts', action: 'list', page: 1, perPage: 20 })
+    expect(res.meta?.total).toBe(42)
+    expect(res.meta?.page).toBe(1)
+    expect(res.meta?.perPage).toBe(20)
+    expect(res.meta?.pages).toBe(3)
+  })
+
+  it('list → meta.total falls back to data.length when no Content-Range', async () => {
+    mockFetch(() => ok([record]))
+    const res = await adapter.query({ collection: 'posts', action: 'list' })
+    expect(res.meta?.total).toBe(1)
+  })
+
+  it('list → Prefer: count=exact header sent', async () => {
+    mockFetch(() => ok([]))
+    await adapter.query({ collection: 'posts', action: 'list' })
+    const prefer = vi.mocked(fetch).mock.calls[0][1].headers['Prefer']
+    expect(prefer).toContain('count=exact')
+  })
+
   it('response shape matches BackendResponse', async () => {
     mockFetch(() => ok([record]))
     const res = await adapter.query({ collection: 'posts', action: 'list' })
@@ -307,6 +337,21 @@ describe('PocketBase data adapter', () => {
   it('healthCheck returns false on network error', async () => {
     mockFetch(() => { throw new Error('network') })
     expect(await adapter.healthCheck()).toBe(false)
+  })
+
+  it('list → meta.total from totalItems field', async () => {
+    mockFetch(() => ok({ items: [record], totalItems: 57, totalPages: 3, page: 1, perPage: 20 }))
+    const res = await adapter.query({ collection: 'posts', action: 'list', page: 1, perPage: 20 })
+    expect(res.meta?.total).toBe(57)
+    expect(res.meta?.pages).toBe(3)
+    expect(res.meta?.page).toBe(1)
+    expect(res.meta?.perPage).toBe(20)
+  })
+
+  it('list → meta.total falls back to data.length when no totalItems', async () => {
+    mockFetch(() => ok({ items: [record, record] }))
+    const res = await adapter.query({ collection: 'posts', action: 'list' })
+    expect(res.meta?.total).toBe(2)
   })
 
   it('response shape matches BackendResponse', async () => {

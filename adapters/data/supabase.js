@@ -4,31 +4,26 @@
  */
 export function createSupabaseDataAdapter({ projectUrl, anonKey, serviceKey }) {
   const base = `${projectUrl}/rest/v1`
-  const headers = {
+  const baseHeaders = {
     'apikey': anonKey,
     'Authorization': `Bearer ${serviceKey ?? anonKey}`,
     'Content-Type': 'application/json',
     'Prefer': 'return=representation'
   }
 
-  function buildQuery(filters = {}) {
-    const params = Object.entries(filters).map(([k, v]) => `${k}=eq.${encodeURIComponent(v)}`)
-    return params.length ? '?' + params.join('&') : ''
-  }
-
-  async function request(method, path, body) {
+  async function request(method, path, body, extraHeaders = {}) {
     try {
       const res = await fetch(path, {
         method,
-        headers,
+        headers: { ...baseHeaders, ...extraHeaders },
         body: body !== undefined ? JSON.stringify(body) : undefined
       })
-      if (res.status === 429) return { signal: 'rate_limited', status: 429 }
-      if (!res.ok) return { signal: 'down', status: res.status }
+      if (res.status === 429) return { signal: 'rate_limited', status: 429, headers: res.headers }
+      if (!res.ok) return { signal: 'down', status: res.status, headers: res.headers }
       const data = res.status === 204 ? null : await res.json()
-      return { data, status: res.status }
+      return { data, status: res.status, headers: res.headers }
     } catch {
-      return { signal: 'down', status: 503 }
+      return { signal: 'down', status: 503, headers: null }
     }
   }
 
@@ -48,12 +43,18 @@ export function createSupabaseDataAdapter({ projectUrl, anonKey, serviceKey }) {
       }
 
       if (action === 'list') {
-        const qs = buildQuery(filters)
-        const order = sort ? `&order=${sort}` : ''
-        const range = `&limit=${perPage}&offset=${(page - 1) * perPage}`
-        const result = await request('GET', `${base}/${collection}${qs || '?'}${qs ? '' : ''}${order}${range}`)
+        const parts = []
+        if (filters) Object.entries(filters).forEach(([k, v]) => parts.push(`${k}=eq.${encodeURIComponent(v)}`))
+        if (sort) parts.push(`order=${sort}`)
+        parts.push(`limit=${perPage}`)
+        parts.push(`offset=${(page - 1) * perPage}`)
+        const queryString = '?' + parts.join('&')
+        const result = await request('GET', `${base}/${collection}${queryString}`, undefined, { 'Prefer': 'return=representation,count=exact' })
         if (result.signal) return { status: result.status, data: null, providerSignal: result.signal }
-        return { status: 200, data: result.data }
+        const contentRange = result.headers?.get('content-range')
+        const total = contentRange ? parseInt(contentRange.split('/')[1]) : (Array.isArray(result.data) ? result.data.length : 0)
+        const pages = Math.ceil(total / perPage) || 1
+        return { status: 200, data: result.data, meta: { total, page, perPage, pages } }
       }
       if (action === 'get') {
         const result = await request('GET', `${base}/${collection}?id=eq.${id}`)
@@ -83,7 +84,7 @@ export function createSupabaseDataAdapter({ projectUrl, anonKey, serviceKey }) {
 
     async healthCheck() {
       try {
-        const res = await fetch(`${base}/`, { headers })
+        const res = await fetch(`${base}/`, { headers: baseHeaders })
         return res.ok
       } catch {
         return false
