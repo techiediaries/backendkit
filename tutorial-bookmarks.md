@@ -852,41 +852,134 @@ const result = await listBookmarks({ instanceId, page, limit, filters })
 
 ---
 
-## Part 9 — Go to production with Supabase
+## Part 9 — Understand what runs where
 
-When you are ready to deploy, create a Supabase account at https://supabase.com. Create a new project. Then:
+Before going to production, it helps to see the full picture:
 
-**Step 1 — Run the SQL schema**
-
-Go to Supabase Dashboard → SQL Editor → New Query. Paste the contents of `demo/db/schema.sql` and run it. This creates the `bookmarks` table with the same columns as your PocketBase collection.
-
-**Step 2 — Get your credentials**
-
-Go to Project Settings → API. You need:
-- **Project URL** — looks like `https://abcdefgh.supabase.co`
-- **anon key** — a long JWT starting with `eyJ`
-- **service_role key** — another long JWT (keep this secret)
-
-**Step 3 — Set environment variables**
-
-```bash
-export SUPABASE_URL=https://abcdefgh.supabase.co
-export SUPABASE_ANON_KEY=eyJ...
-export SUPABASE_SERVICE_KEY=eyJ...
+```
+LOCAL DEV                          PRODUCTION
+─────────────────────              ────────────────────────────────────
+Browser (index.html)               Browser (index.html)
+  ↓ fetch to localhost:3001           ↓ fetch to supabase.co/functions/v1
+demo/server.js (Node.js)           supabase/functions/bookmarks/index.js (Deno)
+  ↓ imports                           ↓ imports (same file)
+demo/bookmarks.js                  demo/bookmarks.js
+  ↓ dataRouter.query()                ↓ dataRouter.query()
+PocketBase (localhost:8090)        Supabase PostgREST (cloud)
 ```
 
-**Step 4 — Restart the server**
+`demo/server.js` and `supabase/functions/bookmarks/index.js` are **two entry points for the same API**. They both import `demo/bookmarks.js` and call the same five functions. The only difference is the runtime: Node.js locally, Deno on Supabase's edge network.
+
+`demo/server.js` is **not deployed to production**. It only runs on your laptop during development.
+
+---
+
+## Part 10 — Deploy to Supabase
+
+**Step 1 — Install the Supabase CLI**
 
 ```bash
-node demo/server.js
+npm install -g supabase
 ```
 
-That is it. No code changes. `buildConfig()` detects `SUPABASE_URL` is set and switches to:
+**Step 2 — Create a Supabase account and project**
 
-- Supabase as the **primary** data provider
-- PocketBase as the **read-fallback** (if Supabase is down or rate-limited, PocketBase answers instead)
+Go to https://supabase.com, create an account, and create a new project. Wait for it to finish provisioning (about a minute).
 
-Your bookmarks page works exactly the same. The only difference is where the data is stored.
+**Step 3 — Link your local repo to your Supabase project**
+
+```bash
+supabase login
+supabase link --project-ref abcdefgh   # your project ref from the dashboard URL
+```
+
+**Step 4 — Run the database schema**
+
+Go to Supabase Dashboard → SQL Editor → New Query. Paste the contents of `demo/db/schema.sql` and click **Run**. This creates the `bookmarks` table with indexes, the `updated_at` trigger, and Row Level Security.
+
+**Step 5 — Get your credentials**
+
+Go to Project Settings → API:
+- **Project URL** — `https://abcdefgh.supabase.co`
+- **anon key** — long JWT starting with `eyJ`
+- **service_role key** — another long JWT (treat this like a password — never expose it in client code)
+
+**Step 6 — Add the service key as a secret**
+
+The `SUPABASE_URL` and `SUPABASE_ANON_KEY` are automatically available inside Edge Functions. The `service_role` key must be added manually because it is sensitive:
+
+```bash
+supabase secrets set SUPABASE_SERVICE_KEY=eyJ...your-service-role-key...
+```
+
+**Step 7 — Deploy the Edge Function**
+
+```bash
+supabase functions deploy bookmarks
+```
+
+The CLI uploads `supabase/functions/bookmarks/index.js` and its imports (including `demo/bookmarks.js` and the BackendKit source files it needs). After a few seconds you will see:
+
+```
+Deployed Function bookmarks on project abcdefgh
+URL: https://abcdefgh.supabase.co/functions/v1/bookmarks
+```
+
+**Step 8 — Update the client API URL**
+
+Open `demo/index.html`. Find this line near the top of the `<script>`:
+
+```js
+const API = 'http://localhost:3001/api'
+```
+
+Change it to your Supabase function URL:
+
+```js
+const API = 'https://abcdefgh.supabase.co/functions/v1'
+```
+
+> **Tip for teams:** Instead of editing the HTML directly, pass the URL at build time. If you use Vite or any bundler, you can read it from `import.meta.env.VITE_API_URL`. For a zero-build setup, host the HTML on Supabase Storage and use a deploy script to replace the URL string before uploading.
+
+**Step 9 — Open the live app**
+
+Open `demo/index.html` in your browser (or deploy it to Supabase Storage / any static host). Add a bookmark. It is saved to Supabase PostgREST, processed by the Edge Function, routed by BackendKit — all in the cloud.
+
+---
+
+## Part 11 — What the Edge Function file does differently
+
+Open `supabase/functions/bookmarks/index.js`. It looks almost identical to `server.js` with two differences:
+
+**1. `Deno.serve()` instead of `createServer()`**
+
+```js
+// Node.js (server.js)
+import { createServer } from 'node:http'
+const server = createServer(async (req, res) => { ... })
+server.listen(3001)
+
+// Deno Edge Function
+Deno.serve(async (req) => {
+  return new Response(JSON.stringify(data), { status: 200, headers: {...} })
+})
+```
+
+Supabase Edge Functions use Deno's built-in HTTP server. Instead of writing to a `res` object, you return a `Response`. The `Request` object (`req`) is the standard Web API `Request` — the same one used in Service Workers and Cloudflare Workers.
+
+**2. No `/api` prefix in the routes**
+
+```js
+// server.js — routes include /api/
+url.pathname === '/api/bookmarks'
+
+// Edge Function — no /api prefix
+url.pathname === '/bookmarks'
+```
+
+The Edge Function is already deployed at `/functions/v1/bookmarks`, so Supabase strips the prefix. The routes inside the function are relative to that base path.
+
+**Everything else is identical.** The same `demo/bookmarks.js` is imported. The same BackendKit `dataRouter.query()` calls happen. Supabase automatically injects `SUPABASE_URL` and `SUPABASE_ANON_KEY`, so `buildConfig()` sees them and configures the Supabase data adapter. No code changes.
 
 ---
 
@@ -903,12 +996,14 @@ Your bookmarks page works exactly the same. The only difference is where the dat
 | Dynamic config | `buildConfig()` switches providers via env vars |
 | Instance ID pattern | no-auth multi-user via UUID header |
 | `Content-Range` / pagination meta | `res.meta.total`, `res.meta.pages` |
+| Two entry points, one module | `server.js` (Node.js) and Edge Function (Deno) both import `bookmarks.js` |
+| `Deno.serve()` vs `createServer()` | different runtime APIs, same business logic |
 
 ---
 
 ## Next steps
 
-- **Add a Supabase Edge Function** so the API runs in the cloud instead of on your laptop.
-- **Add JWT auth** — swap the UUID instance ID for a real login. BackendKit has a built-in `createJwtAuthAdapter` that integrates with `dataRouter`.
-- **Add a Cloudflare Worker** as the compute provider so requests rotate between CF and Supabase Edge automatically.
-- **Export bookmarks** — add a `GET /api/bookmarks/export` route that calls `listBookmarks` with `limit: 1000` and streams JSON.
+- **Add JWT auth** — swap the UUID instance ID for a real login. BackendKit has a built-in `createJwtAuthAdapter` that integrates with `dataRouter`. The Edge Function would call `authAdapter.verify(req.headers.get('authorization'))` before processing requests.
+- **Add Cloudflare Workers as a second compute provider** — deploy the same handler as a CF Worker. BackendKit's compute router rotates between Supabase Edge and Cloudflare automatically when one hits its free-tier limit.
+- **Export bookmarks** — add a `GET /bookmarks/export` route that calls `listBookmarks` with `limit: 1000` and returns a JSON file download.
+- **Host the frontend on Supabase Storage** — `supabase storage upload demo/index.html` puts it at a public URL so the whole app is on Supabase with no other hosting needed.
